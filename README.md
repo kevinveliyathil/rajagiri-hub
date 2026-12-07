@@ -1,120 +1,58 @@
-Rajagiri Hub
+# Rajagiri Hub
 
-A unified, dark-glass Windows desktop application that brings all essential Rajagiri campus services—Wi-Fi, Fedena ERP, Moodle LMS, College Mail, and Academic Calendar—into a single fast, local workspace.
+An all-in-one, local-first Windows desktop application built for students at Rajagiri College of Social Sciences. It brings campus Wi-Fi management, Fedena attendance, Moodle LMS resources, College Mail, and the Academic Calendar into a single dark-glass desktop window—with credentials encrypted locally via Windows DPAPI.
 
-Built with Python, Flask, and pywebview (Edge WebView2).
+## Features
 
-Features
+- **Rajagiri Wi-Fi Manager:** Auto-connects to campus captive portals, monitors live signal/latency/uptime, runs built-in speed tests, keeps sessions alive, and auto-switches to the faster campus network.
+- **Fedena ERP Attendance:** Syncs subject-wise attendance directly in the background, tracks present/total hours, and opens the portal with auto-login when needed.
+- **Moodle LMS Sync:** Fetches enrolled courses, upcoming assignment deadlines, course modules, downloadable local notes, and inline lecture video streaming.
+- **College Mail Agent:** Syncs today's and yesterday's inbox messages in the background, supports Google 2FA verification prompts when required, and enforces strict account isolation on account switches.
+- **Academic Calendar:** Combines custom personal events with synced Moodle assignment deadlines in one monthly view.
+- **Encrypted Credentials Vault:** Stores login credentials locally in SQLite encrypted with Windows DPAPI (`CryptProtectData`), paired with a per-session local API token (`X-Hub-Token`) and one-click vault wipe.
 
-Rajagiri Wi-Fi Gateway
+## Tech Stack
 
-One-click login and logout for the campus Sophos captive portal (172.16.0.20:8090).
+- **Backend:** Python, Flask, Werkzeug, SQLite
+- **Desktop Shell:** `pywebview` (Edge WebView2)
+- **Frontend:** HTML, CSS, Vanilla JavaScript (dark glass UI)
+- **Security:** Windows DPAPI credential encryption & localhost-only token-guarded APIs
 
-Best Net / Auto-Switch: Benchmarks Rajagiri vs Rajagiri 2 and automatically switches when speeds drop below your chosen threshold.
+## Project Structure
 
-Background Keep-Alive heartbeat and live telemetry (SSID, signal strength, ping, uptime, and quick speed test).
-
-Fedena ERP Attendance Agent
-
-Silent background attendance sync with subject-wise percentages.
-
-Automatic 75% safe-skip / classes-needed calculation and OD tracking.
-
-One-click portal launcher with auto-fill login.
-
-Moodle LMS & Notes Vault
-
-Syncs upcoming assignment deadlines and enrolled courses in the background.
-
-Browse course modules, download notes locally into organized subject folders, and watch class videos directly inside the app.
-
-College Mail Agent
-
-Background WebView2 Mail Agent that fetches and categorizes daily campus emails (Today / Yesterday views).
-
-Full in-app email reader with quick links, attachments, and one-click + Calendar scheduling.
-
-Supports Google 2FA / Phone Prompt verification and strict account isolation when switching users.
-
-Academic Calendar
-
-Monthly calendar view with color-coded indicators for Moodle submissions, exams, holidays, and milestones.
-
-Automatically merges synced Moodle assignment deadlines into the upcoming schedule.
-
-Privacy & Local Security
-
-Encrypted Credentials Vault: Credentials are stored locally in SQLite and encrypted using Windows DPAPI inside %LOCALAPPDATA%\RajagiriHub.
-
-Local API Guard: All /api/* endpoints are locked to 127.0.0.1 / localhost and protected with a per-session X-Hub-Token.
-
-Selective Setup: Connect Rajagiri Wi-Fi first, then add Fedena, Moodle, or College Mail whenever you want.
-
-Tech Stack
-
-Backend: Python 3, Flask, Werkzeug
-
-Desktop Shell: pywebview (Microsoft Edge WebView2)
-
-Frontend: HTML5, CSS3 (Dark Glassmorphism with Obsidian, Arctic Slate, and Emerald Matte themes), Vanilla JavaScript
-
-Storage & Security: SQLite + Windows DPAPI encryption
-
-Getting Started
-
-Prerequisites
-
-Windows 10 / 11 (with Microsoft Edge WebView2 Runtime installed)
-
-Python 3.10+
-
-Installation
-
+```text
+rajagiri-hub/
+├── app.py                  # Flask server, pywebview shell, and sync orchestrator
+├── database.py             # SQLite + Windows DPAPI encrypted credentials vault
+├── wifi_engine.py          # Campus Wi-Fi detection, captive portal login, speed tests
+├── fedena_engine.py        # Fedena ERP attendance scraper and cache
+├── moodle_engine.py        # Moodle courses, deadlines, notes, and video resolver
+├── mail_engine.py          # Gmail WebView2 scraping helpers and daily cache
+├── academic_calendar.py    # Calendar storage and Moodle deadline merger
+├── templates/
+│   └── index.html          # Single-page dark glass desktop interface
+└── requirements.txt        # Python dependencies
+Setup & Usage (Windows)
 Clone the repository
 
-git clone https://github.com/kevinveliyathil/rajagiri-hub.git
+PowerShell
+git clone [https://github.com/kevinveliyathil/rajagiri-hub.git](https://github.com/kevinveliyathil/rajagiri-hub.git)
 cd rajagiri-hub
+Create a virtual environment and install dependencies
 
-
-Create and activate a virtual environment
-
+PowerShell
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-
-
-Install dependencies
-
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Run the application
 
-
-Run Rajagiri Hub
-
+PowerShell
 .\.venv\Scripts\python.exe app.py
+(For silent background launch without a console window, use pythonw.exe app.py or pass --background to pre-warm at Windows startup.)
 
+First-time setup
+Enter your campus credentials inside the in-app Setup Wizard / Credentials Vault. All credentials and caches stay strictly on your local machine (%LOCALAPPDATA%\RajagiriHub).
 
-Launch Modes & Shortcuts
+Privacy & Security
+Zero cloud servers or external credential storage—all authentication happens directly between your PC and campus portals.
 
-Normal Launch: python app.py (or pythonw.exe app.py for windowless console launch via a Desktop shortcut).
-
-Silent Pre-Warm (Startup): pythonw.exe app.py --background starts the app hidden so clicking the shortcut wakes it instantly.
-
-Clean Quit: python app.py --quit cleanly shuts down the background server and WebView2 windows.
-
-Project Structure
-
-rajagiri_hub/
-├── app.py                  # Flask server, pywebview shell, and sync orchestrator
-├── database.py             # Encrypted SQLite credentials vault and settings
-├── wifi_engine.py          # Campus Wi-Fi detection, Sophos auth, speed test & switching
-├── fedena_engine.py        # Fedena ERP HTTP sync and attendance calculator
-├── moodle_engine.py        # Moodle LMS sync, module parser, notes downloader & video resolver
-├── mail_engine.py          # Daily mail cache, parser, and WebView2 Gmail scripts
-├── academic_calendar.py    # Calendar events and Moodle deadline integration
-├── templates/
-│   └── index.html          # Single-file dark-glass UI
-└── requirements.txt        # Python dependencies
-
-
-Disclaimer
-
-This is an independent, student-built desktop utility created to streamline access to campus portals. All credentials and cached data remain strictly on your local machine.
+Database files (*.db), WebView2 browser sessions, and local caches are excluded via .gitignore.
