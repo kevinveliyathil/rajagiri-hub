@@ -1,0 +1,1970 @@
+import glob
+import hmac
+import json
+import os
+import re
+import secrets
+import socket
+import ssl
+import sys
+import urllib.request
+
+BG_MODE = "--background" in sys.argv
+_DATA_DIR = os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.dirname(os.path.abspath(__file__)),
+    "RajagiriHub",
+)
+_RUNTIME_FILE = os.path.join(_DATA_DIR, "runtime.json")
+
+
+def _call_running_instance(endpoint, timeout=0.45):
+    port, token = 18421, ""
+    try:
+        with open(_RUNTIME_FILE, "r", encoding="utf-8") as f:
+            rt = json.load(f)
+        port = int(rt.get("port") or 18421)
+        token = str(rt.get("token") or "")
+    except Exception:
+        pass
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{endpoint}",
+        headers={"X-Hub-Token": token},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status == 200
+
+
+if __name__ == "__main__":
+    if "--quit" in sys.argv:
+        try:
+            _call_running_instance("/api/quit", timeout=0.6)
+        except Exception:
+            pass
+        sys.exit(0)
+    if not BG_MODE:
+        try:
+            if _call_running_instance("/api/wake", timeout=0.35):
+                sys.exit(0)
+        except Exception:
+            pass
+
+os.environ.setdefault(
+    "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+    "--disable-component-update --disable-extensions --no-first-run "
+    "--disable-background-timer-throttling --disable-renderer-backgrounding "
+    "--disable-backgrounding-occluded-windows --proxy-bypass-list=127.0.0.1;localhost",
+)
+
+from datetime import datetime
+import threading
+import time
+import traceback
+import webbrowser
+from urllib.parse import quote
+import webview
+from flask import Flask, Response, jsonify, render_template, request, send_file, stream_with_context
+from werkzeug.serving import make_server
+from database import (
+    init_db,
+    save_cred,
+    get_cred,
+    get_all_usernames,
+    get_saved_status,
+    get_all_settings,
+    get_setting,
+    set_setting,
+    get_vault_security_status,
+    wipe_all_credentials,
+)
+from wifi_engine import (
+    CAMPUS_SSIDS,
+    canonical_ssid,
+    connect_best_wifi,
+    disconnect_wifi,
+    check_wifi_status,
+    get_campus_signal_map,
+    send_portal_keepalive,
+    run_speed_test,
+    smart_switch_by_speed,
+)
+from mail_engine import (
+    build_gmail_read_body_js,
+    build_gmail_refresh_js,
+    build_gmail_scrape_js,
+    build_gmail_state_js,
+    get_daily_mail_cache,
+    ingest_scraped_mails,
+    save_mail_debug,
+    set_agent_signed_in,
+    update_mail_full_body,
+)
+from fedena_engine import (
+    build_scrape_js,
+    get_fedena_cache,
+    save_fedena_cache,
+    sync_fedena_http,
+    update_fedena_prefs,
+)
+from moodle_engine import (
+    MOODLE_MY_URL,
+    build_moodle_fix_js,
+    build_moodle_login_js,
+    download_moodle_resource,
+    fetch_course_modules,
+    get_downloads_map,
+    get_moodle_cache,
+    get_subject_notes_folder,
+    is_safe_notes_path,
+    open_moodle_video_stream,
+    resolve_moodle_video,
+    sync_moodle_http,
+)
+from academic_calendar import (
+    add_calendar_event,
+    delete_calendar_event,
+    get_calendar_payload,
+)
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+app = Flask(__name__, template_folder=os.path.join(BASE_DIR, "templates"))
+app.config["TEMPLATES_AUTO_RELOAD"] = False
+init_db()
+
+HUB_API_TOKEN = secrets.token_urlsafe(32)
+ALLOWED_SSID_PREFS = ("Auto",) + CAMPUS_SSIDS
+VAULT_SERVICES = ("wifi", "fedena", "lms", "mail")
+SERVICE_LABELS = {
+    "wifi": "Rajagiri Wi-Fi",
+    "fedena": "Fedena ERP",
+    "lms": "Moodle LMS",
+    "mail": "College Mail",
+}
+ALLOWED_COURSES = ("MCA", "MBA", "MSc", "MSW", "MA", "BCom", "BBA", "BSc", "BSW", "BA")
+ALLOWED_SEMESTERS = ("Sem 1", "Sem 2", "Sem 3", "Sem 4", "Sem 5", "Sem 6", "Sem 7", "Sem 8")
+MAIL_AGENT_TITLE = "College Mail Agent"
+_STARTUP_SYNC_COOLDOWN = 120.0
+_EMAIL_RE = re.compile(r"^[^\s@]+@rajagiri\.edu$", re.I)
+
+_EMPTY_FEDENA_CACHE = {"overall": {"status": "empty", "pct": None, "margin_text": ""}, "subjects": [], "present": 0, "total": 0, "last_synced": ""}
+_EMPTY_MOODLE_CACHE = {"deadlines": [], "courses": [], "last_synced": ""}
+_EMPTY_MAIL_CACHE = {"today_items": [], "yesterday_items": [], "items": [], "today_count": 0, "yesterday_count": 0, "unread_count": 0, "last_synced": "", "date_label": "", "agent_signed_in": False}
+
+_AUTH_ERR_KEYWORDS = (
+    "invalid", "wrong", "incorrect", "login failed", "failed login",
+    "authentication failed", "auth failed", "bad credentials", "unauthorized",
+    "access denied", "denied", "check your username", "check username",
+    "check password", "mismatch", "couldn't find your google account",
+    "wrong password", "invalid username", "invalid password", "rejected",
+    "unable to login", "sign-in failed", "cannot login",
+)
+_2FA_KEYWORDS = (
+    "2fa", "two-factor", "two factor", "2-step", "otp", "verification code",
+    "authenticator", "captcha", "verify your phone", "approve sign", "sso",
+)
+
+wifi_lock = threading.Lock()
+wifi_refresh_lock = threading.Lock()
+wifi_connect_lock = threading.Lock()
+switch_lock = threading.Lock()
+fedena_sync_lock = threading.Lock()
+moodle_sync_lock = threading.Lock()
+
+main_win_ref = {"win": None, "quitting": False, "centered": not BG_MODE}
+wifi_session = {
+    "connected_since": None, "last_speed_mbps": None, "last_switch_note": "",
+    "last_switch_ts": 0.0, "switching": False, "manual_disconnect": False,
+}
+wifi_status_cache = {
+    "state": "unconfigured", "label": "Not Set Up", "on_campus": False,
+    "network_name": "--", "connected_ssid": "", "signal": "",
+    "ping_ms": None, "portal_host": "172.16.0.20:8090", "updated_at": 0.0,
+}
+
+_mail_agent_lock = threading.Lock()
+_mail_agent_state = {"win": None, "watcher_active": False}
+
+_startup_sync_lock = threading.Lock()
+_startup_sync_state = {
+    "running": False, "loader_ready": True, "started_ts": 0.0, "completed_ts": 0.0,
+    "steps": {"wifi": "idle", "fedena": "idle", "moodle": "idle", "mail": "idle"},
+    "messages": {}, "auth_errors": {},
+}
+
+
+# ---------------- Local API Security Guard ----------------
+
+@app.before_request
+def _guard_local_api():
+    host = (request.host or "").split(":")[0].lower()
+    if host not in ("127.0.0.1", "localhost"):
+        return jsonify({"ok": False, "message": "Blocked non-local host."}), 403
+    if not request.path.startswith("/api/"):
+        return None
+    origin = (request.headers.get("Origin") or "").strip().lower()
+    if origin and not origin.startswith(("http://127.0.0.1:", "http://localhost:")):
+        return jsonify({"ok": False, "message": "Blocked cross-origin request."}), 403
+    sent = request.headers.get("X-Hub-Token") or request.args.get("token") or ""
+    if not hmac.compare_digest(sent, HUB_API_TOKEN):
+        return jsonify({"ok": False, "message": "Unauthorized local API request."}), 403
+
+
+def _is_auth_failure(msg):
+    low = str(msg or "").lower()
+    if any(w in low for w in ("no internet", "offline", "timed out", "connection")):
+        return False
+    return any(k in low for k in _AUTH_ERR_KEYWORDS)
+
+
+def _is_2fa_challenge(msg):
+    low = str(msg or "").lower()
+    return any(k in low for k in _2FA_KEYWORDS)
+
+
+def _fast_tls_reachable(host="fedena.rajagiri.edu", timeout=0.65):
+    """~60ms check proving we are online past any captive portal without spawning netsh/ping."""
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((host, 443), timeout=timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host):
+                return True
+    except Exception:
+        return False
+
+
+def _clean_settings():
+    s = get_all_settings()
+    norm = canonical_ssid(s.get("campus_ssid", "Auto"))
+    s["campus_ssid"] = norm if norm in ALLOWED_SSID_PREFS else "Auto"
+    return s
+
+
+def _clean_saved_status(mail_cred=None):
+    raw = get_saved_status()
+    mc = mail_cred if mail_cred is not None else get_cred("mail")
+    out = {}
+    for svc in VAULT_SERVICES:
+        if svc == "mail":
+            pw = mc.get("password", "")
+            out["mail"] = bool(mc.get("username") and pw and pw != "agent_session")
+        else:
+            out[svc] = bool(raw.get(svc))
+    return out
+
+
+def _get_student_profile():
+    name = (get_setting("student_name", "") or "").strip()[:60]
+    course = (get_setting("student_course", "MCA") or "MCA").strip()
+    semester = (get_setting("student_semester", "Sem 2") or "Sem 2").strip()
+    if course not in ALLOWED_COURSES:
+        course = "MCA"
+    if semester not in ALLOWED_SEMESTERS:
+        semester = "Sem 2"
+    return {"name": name, "course": course, "semester": semester}
+
+
+def _needs_initial_setup(saved=None):
+    s = saved if saved is not None else _clean_saved_status()
+    return not bool(s.get("wifi"))
+
+
+def _safe_fedena_cache(saved=None):
+    s = saved if saved is not None else _clean_saved_status()
+    return get_fedena_cache() if s.get("fedena") else dict(_EMPTY_FEDENA_CACHE)
+
+
+def _safe_moodle_cache(saved=None):
+    s = saved if saved is not None else _clean_saved_status()
+    return get_moodle_cache() if s.get("lms") else dict(_EMPTY_MOODLE_CACHE)
+
+
+def _safe_mail_cache(saved=None):
+    s = saved if saved is not None else _clean_saved_status()
+    return get_daily_mail_cache() if s.get("mail") else dict(_EMPTY_MAIL_CACHE)
+
+
+def _unconfigured_wifi_status(settings=None):
+    return {
+        "state": "unconfigured", "label": "Not Set Up", "on_campus": False,
+        "network_name": "--", "connected_ssid": "", "signal": "", "ping_ms": None,
+        "portal_host": "172.16.0.20:8090", "uptime_sec": 0,
+        "settings": settings if settings is not None else _clean_settings(),
+        "last_speed_mbps": None, "last_switch_note": "Enter Wi-Fi credentials to connect.",
+        "switching": False, "manual_disconnect": False, "configured": False,
+    }
+
+
+def _wipe_service_cache_files(patterns):
+    for root in (_DATA_DIR, BASE_DIR):
+        if not os.path.isdir(root):
+            continue
+        for pat in patterns:
+            for path in glob.glob(os.path.join(root, pat)):
+                name = os.path.basename(path).lower()
+                if "calendar" in name or name == "runtime.json":
+                    continue
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+
+
+def _wipe_all_local_caches():
+    try:
+        save_fedena_cache(dict(_EMPTY_FEDENA_CACHE))
+    except Exception:
+        pass
+    _reset_mail_agent_session(clear_cache_file=True, force_logout=True)
+    _wipe_service_cache_files(("*fedena*.json", "*moodle*.json", "*mail*.json"))
+    with wifi_lock:
+        wifi_session.update({"connected_since": None, "last_speed_mbps": None, "last_switch_note": "", "last_switch_ts": 0.0, "switching": False, "manual_disconnect": False})
+        wifi_status_cache.update({"state": "unconfigured", "label": "Not Set Up", "on_campus": False, "network_name": "--", "connected_ssid": "", "signal": "", "ping_ms": None, "updated_at": 0.0})
+
+
+def _center_coords():
+    try:
+        scr = webview.screens[0]
+        sw, sh = scr.width, scr.height
+    except Exception:
+        sw, sh = 1920, 1080
+    return max(40, int((sw - 980) / 2)), max(30, int((sh - 780) / 2))
+
+
+def _active_wifi_cred():
+    return get_cred("wifi")
+
+
+def _active_mail_email():
+    return (get_cred("mail").get("username") or "").strip()
+
+
+def _calendar_with_moodle(moodle_data=None, saved=None):
+    data = moodle_data if isinstance(moodle_data, dict) else _safe_moodle_cache(saved=saved)
+    deadlines = data.get("deadlines", [])
+    try:
+        return get_calendar_payload(extra_events=deadlines)
+    except TypeError:
+        return get_calendar_payload()
+
+
+def _sync_session_timer(status):
+    with wifi_lock:
+        if status["state"] == "connected":
+            if wifi_session["connected_since"] is None:
+                wifi_session["connected_since"] = time.time()
+            uptime_sec = int(time.time() - wifi_session["connected_since"])
+        else:
+            wifi_session["connected_since"] = None
+            uptime_sec = 0
+    return uptime_sec
+
+
+def _refresh_wifi_cache(force=False):
+    if not _clean_saved_status().get("wifi"):
+        return _unconfigured_wifi_status()
+    with wifi_refresh_lock:
+        if not force:
+            with wifi_lock:
+                age = time.time() - wifi_status_cache.get("updated_at", 0.0)
+                if age < 6.0 and wifi_status_cache.get("updated_at", 0.0) > 0:
+                    return dict(wifi_status_cache)
+        preferred = canonical_ssid(get_setting("campus_ssid", "Auto"))
+        status = check_wifi_status(preferred_label=preferred)
+        with wifi_lock:
+            wifi_status_cache.update(status)
+            wifi_status_cache["updated_at"] = time.time()
+        _sync_session_timer(status)
+        return dict(status)
+
+
+def _trigger_async_wifi_refresh(force=False):
+    if wifi_refresh_lock.locked() or not _clean_saved_status().get("wifi"):
+        return
+    threading.Thread(target=_refresh_wifi_cache, kwargs={"force": force}, daemon=True).start()
+
+
+def _mark_connected_fast(active_net):
+    now = time.time()
+    with wifi_lock:
+        wifi_session["connected_since"] = now
+        wifi_session["last_switch_note"] = f"Connected to {active_net}."
+        wifi_status_cache.update({
+            "state": "connected", "label": f"{active_net} Active", "on_campus": True,
+            "network_name": active_net, "connected_ssid": active_net, "updated_at": now,
+        })
+    threading.Thread(target=lambda: (time.sleep(1.5), _refresh_wifi_cache(force=True)), daemon=True).start()
+
+
+def _connect_wifi_serialized(target_ssid=None, force_switch=False, cred_override=None):
+    with wifi_connect_lock:
+        cred = cred_override if cred_override is not None else _active_wifi_cred()
+        if not cred.get("username") or not cred.get("password"):
+            return False, "Save Rajagiri Wi-Fi credentials first.", ""
+        target = target_ssid or _clean_settings()["campus_ssid"]
+        ok, msg, active_net = connect_best_wifi(
+            cred["username"], cred["password"], target_ssid=target, force_switch=force_switch,
+        )
+        if ok:
+            _mark_connected_fast(active_net)
+        elif _is_auth_failure(msg) and cred_override is None:
+            wifi_session["manual_disconnect"] = True
+        return ok, msg, active_net
+
+
+def wifi_watchdog_worker():
+    time.sleep(1.0)
+    try:
+        if _clean_saved_status().get("wifi"):
+            settings = _clean_settings()
+            status = _refresh_wifi_cache(force=True)
+            if settings["auto_connect"] and not wifi_session["manual_disconnect"]:
+                should_connect = status["state"] == "login_needed" or (status["state"] == "offline" and bool(get_campus_signal_map()))
+                if should_connect:
+                    _connect_wifi_serialized(target_ssid=settings["campus_ssid"])
+    except Exception:
+        pass
+
+    last_speed_check = time.time()
+    last_keepalive = time.time()
+    while True:
+        time.sleep(20)
+        try:
+            if not _clean_saved_status().get("wifi") or wifi_session["manual_disconnect"]:
+                continue
+            settings = _clean_settings()
+            preferred = settings["campus_ssid"]
+            status = _refresh_wifi_cache(force=True)
+            now = time.time()
+
+            if settings["keep_alive"] and (now - last_keepalive >= 55):
+                last_keepalive = now
+                cred = _active_wifi_cred()
+                if not cred.get("username") or not cred.get("password"):
+                    continue
+                if status["state"] == "connected" and status["on_campus"]:
+                    if not send_portal_keepalive(cred["username"], status.get("connected_ssid", "")):
+                        fresh = _refresh_wifi_cache(force=True)
+                        if fresh["state"] == "login_needed":
+                            _connect_wifi_serialized(target_ssid=fresh.get("connected_ssid") or preferred)
+                elif status["state"] == "login_needed":
+                    _connect_wifi_serialized(target_ssid=status.get("connected_ssid") or preferred)
+
+            if settings["auto_switch"] and preferred == "Auto" and (now - last_speed_check >= 180):
+                last_speed_check = now
+                if now - wifi_session["last_switch_ts"] < 300 or not status["on_campus"]:
+                    continue
+                if not switch_lock.acquire(blocking=False):
+                    continue
+                try:
+                    wifi_session["switching"] = True
+                    cred = _active_wifi_cred()
+                    result = smart_switch_by_speed(
+                        cred["username"], cred["password"],
+                        preferred_net=preferred, min_speed_mbps=settings["min_speed_mbps"], force_compare=False,
+                    )
+                    if result.get("mbps", 0) > 0:
+                        wifi_session["last_speed_mbps"] = result["mbps"]
+                    if result["switched"]:
+                        wifi_session["last_switch_ts"] = time.time()
+                        wifi_session["last_switch_note"] = result["message"]
+                        _mark_connected_fast(result["active_network"])
+                    elif result.get("mbps", 0) > 0 and result["mbps"] < settings["min_speed_mbps"]:
+                        wifi_session["last_switch_ts"] = time.time()
+                        wifi_session["last_switch_note"] = result["message"]
+                finally:
+                    wifi_session["switching"] = False
+                    switch_lock.release()
+        except Exception:
+            pass
+
+
+# ---------------- Account-Isolated & 2FA-Aware WebView2 Mail Agent ----------------
+
+def _get_mail_login_url(email_override=None):
+    email_addr = (email_override if email_override is not None else _active_mail_email()).strip()
+    cont = quote("https://mail.google.com/mail/u/0/#inbox", safe="")
+    if email_addr:
+        return f"https://accounts.google.com/ServiceLogin?service=mail&Email={quote(email_addr)}&continue={cont}"
+    return f"https://accounts.google.com/ServiceLogin?service=mail&continue={cont}"
+
+
+def _get_mail_logout_then_login_url(email_override=None):
+    return f"https://accounts.google.com/Logout?continue={quote(_get_mail_login_url(email_override=email_override), safe='')}"
+
+
+def _get_mail_agent_url(email_override=None):
+    email_addr = (email_override if email_override is not None else _active_mail_email()).strip()
+    if email_addr:
+        return f"https://mail.google.com/mail/u/?authuser={quote(email_addr)}#inbox"
+    base = (get_daily_mail_cache().get("gmail_base") or "https://mail.google.com/mail/u/0/").rstrip("/")
+    return f"{base}/#inbox"
+
+
+def _is_login_or_landing_url(url):
+    low = (url or "").lower()
+    return "accounts.google.com" in low or "workspace.google.com" in low or "/gmail/about" in low
+
+
+def _hide_agent_quietly(win):
+    try:
+        win.hide()
+    except Exception:
+        pass
+
+
+def _show_agent_front(win):
+    cx, cy = _center_coords()
+    try:
+        win.restore()
+        win.move(cx, cy)
+        win.show()
+        win.on_top = True
+        time.sleep(0.08)
+        win.on_top = False
+    except Exception:
+        pass
+
+
+def _reset_mail_agent_session(clear_cache_file=False, force_logout=False):
+    set_agent_signed_in(False)
+    if force_logout:
+        set_setting("mail_force_logout", "1")
+    mw = _mail_agent_state.get("win")
+    _mail_agent_state["win"] = None
+    if mw is not None:
+        try:
+            mw.destroy()
+        except Exception:
+            pass
+    if clear_cache_file:
+        _wipe_service_cache_files(("*mail*.json",))
+
+
+def _get_gmail_active_email_js():
+    """Extracts the currently signed-in email address from Gmail's DOM to prevent cross-account leaks."""
+    return r"""
+    (function() {
+        const re = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/;
+        const mTitle = (document.title || "").match(re);
+        if (mTitle) return mTitle[1].toLowerCase();
+        const acct = document.querySelector('a[aria-label*="Google Account"], a[aria-label*="@"], [data-email]');
+        if (acct) {
+            const raw = acct.getAttribute('data-email') || acct.getAttribute('aria-label') || "";
+            const m = raw.match(re);
+            if (m) return m[1].toLowerCase();
+        }
+        return "";
+    })();
+    """
+
+
+def _build_gmail_login_js(email_addr, password):
+    return f"""
+    (function() {{
+        const href = (window.location.href || "").toLowerCase();
+        if (!href.includes("accounts.google.com")) return "not_google_login";
+        const isVis = (el) => !!(el && (el.offsetWidth || el.offsetHeight));
+        const setVal = (el, val) => {{
+            el.focus(); el.value = val;
+            el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+            el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+        }};
+        const email = {json.dumps(email_addr or "")};
+        const pass = {json.dumps(password or "")};
+
+        const p = document.querySelector('input[type="password"][name="Passwd"], input[type="password"]');
+        if (pass && isVis(p) && !window.__hubGmailPassSent) {{
+            window.__hubGmailPassSent = true; setVal(p, pass);
+            const b = document.querySelector('#passwordNext button, #passwordNext');
+            if (b) setTimeout(() => b.click(), 150);
+            return "pass_submitted";
+        }}
+
+        const u = document.querySelector('input[type="email"]#identifierId, input[type="email"]');
+        if (email && isVis(u) && !window.__hubGmailEmailSent) {{
+            window.__hubGmailEmailSent = true; setVal(u, email);
+            const b = document.querySelector('#identifierNext button, #identifierNext');
+            if (b) setTimeout(() => b.click(), 150);
+            return "email_submitted";
+        }}
+
+        // If Google shows the Account Chooser list, click the matching student email or "Use another account"
+        if (email && !window.__hubGmailChooserClicked) {{
+            const items = document.querySelectorAll('[data-identifier], li[role="link"]');
+            for (const it of items) {{
+                const idAttr = (it.getAttribute('data-identifier') || "").toLowerCase();
+                if (idAttr && idAttr === email.toLowerCase()) {{
+                    window.__hubGmailChooserClicked = true;
+                    it.click();
+                    return "chooser_matched";
+                }}
+            }}
+            const other = document.querySelector('#other, div[role="link"][data-profileindex="-1"]');
+            if (other && isVis(other)) {{
+                window.__hubGmailChooserClicked = true;
+                other.click();
+                return "chooser_other";
+            }}
+        }}
+        return "idle";
+    }})();
+    """
+
+
+def _check_gmail_auth_error_js():
+    return r"""
+    (function() {
+        const href = (window.location.href || "").toLowerCase();
+        if (!href.includes("accounts.google.com")) return "";
+        const nodes = document.querySelectorAll('[aria-live="assertive"], .o6cuMc, .OyEIQ, div[jsname="B34EJ"]');
+        for (const n of nodes) {
+            if (!n || !(n.offsetWidth || n.offsetHeight)) continue;
+            const txt = (n.textContent || "").trim();
+            const low = txt.toLowerCase();
+            if (low.includes("wrong password") || low.includes("couldn't find your google account") || low.includes("couldn’t find your google account") || low.includes("enter a valid email")) return txt;
+        }
+        return "";
+    })();
+    """
+
+
+def _check_gmail_2fa_js():
+    """Returns True when Google is waiting on phone approval, OTP, Authenticator, or Passkey 2FA."""
+    return r"""
+    (function() {
+        const href = (window.location.href || "").toLowerCase();
+        if (!href.includes("accounts.google.com")) return false;
+        if (href.includes("/challenge/pwd") || href.includes("/identifier")) return false;
+        if (href.includes("/challenge/") || href.includes("/speedbump") || href.includes("/interstitials")) return true;
+        const txt = ((document.body && document.body.innerText) || "").toLowerCase();
+        return (
+            txt.includes("2-step verification")
+            || txt.includes("check your phone")
+            || txt.includes("tap yes")
+            || txt.includes("verify it's you")
+            || txt.includes("verify it’s you")
+            || txt.includes("enter the code")
+            || txt.includes("verification code")
+            || txt.includes("google authenticator")
+            || txt.includes("use your passkey")
+        );
+    })();
+    """
+
+
+def _is_gmail_loading_js():
+    return r"""
+    (function() {
+        const el = document.querySelector('.v1, div[role="alert"] .vh');
+        if (!el) return false;
+        const txt = (el.textContent || "").toLowerCase();
+        return !!(el.offsetWidth || el.offsetHeight) && (txt.includes("loading") || txt.includes("working"));
+    })();
+    """
+
+
+def _ensure_mail_agent_window(allow_popup=False, cred_override=None):
+    """Guarantees the signed-in Gmail matches the Vault email, and pops open automatically for 2FA phone approval."""
+    win = _mail_agent_state["win"]
+    is_fresh = False
+    cred = cred_override if cred_override is not None else get_cred("mail")
+    mail_u = (cred.get("username") or "").strip().lower()
+    mail_p = cred.get("password") or ""
+    if mail_p == "agent_session":
+        mail_p = ""
+
+    force_logout = get_setting("mail_force_logout", "") == "1"
+    start_url = _get_mail_logout_then_login_url(email_override=mail_u) if force_logout else _get_mail_agent_url(email_override=mail_u)
+    if force_logout:
+        set_setting("mail_force_logout", "0")
+
+    if win is None:
+        is_fresh = True
+        loaded_evt = threading.Event()
+        win = webview.create_window(MAIL_AGENT_TITLE, start_url, width=1020, height=700, minimized=True, focus=False)
+        _mail_agent_state["win"] = win
+        win.events.closed += lambda: _mail_agent_state.__setitem__("win", None)
+        win.events.loaded += lambda: loaded_evt.set()
+        loaded_evt.wait(timeout=2.0)
+    elif force_logout:
+        try:
+            win.load_url(start_url)
+        except Exception:
+            pass
+
+    state = {"status": "loading", "href": ""}
+    state_js = build_gmail_state_js()
+    active_email_js = _get_gmail_active_email_js()
+    err_js = _check_gmail_auth_error_js()
+    tfa_js = _check_gmail_2fa_js()
+    login_js = _build_gmail_login_js(mail_u, mail_p) if (mail_u or mail_p) else ""
+
+    deadline = time.time() + (12.0 if (is_fresh or force_logout) else 5.0)
+    login_detected_at = 0.0
+    redirected_landing = False
+    switched_account = False
+
+    while time.time() < deadline:
+        if _mail_agent_state["win"] is None:
+            return None, {"status": "closed", "href": ""}, is_fresh
+        cur_url = ""
+        try:
+            cur_url = win.get_current_url() or ""
+        except Exception:
+            pass
+        low_url = cur_url.lower()
+
+        if _is_login_or_landing_url(low_url):
+            if not redirected_landing and ("workspace.google.com" in low_url or "/gmail/about" in low_url):
+                redirected_landing = True
+                try:
+                    win.load_url(_get_mail_login_url(email_override=mail_u))
+                except Exception:
+                    pass
+                time.sleep(0.45)
+                continue
+
+            if login_detected_at == 0.0:
+                login_detected_at = time.time()
+
+            if "accounts.google.com" in low_url:
+                try:
+                    err_txt = win.evaluate_js(err_js)
+                    if err_txt:
+                        state = {"status": "auth_error", "href": cur_url, "error": str(err_txt)}
+                        break
+                except Exception:
+                    pass
+
+                # Detect Google 2FA / Phone prompt immediately -> pop up window so student can approve on phone
+                try:
+                    if win.evaluate_js(tfa_js):
+                        state = {"status": "needs_2fa", "href": cur_url}
+                        break
+                except Exception:
+                    pass
+
+                if login_js:
+                    try:
+                        win.evaluate_js(login_js)
+                    except Exception:
+                        pass
+
+            if time.time() - login_detected_at >= (5.5 if login_js else 0.5):
+                state = {"status": "login", "href": cur_url}
+                break
+            time.sleep(0.25)
+            continue
+
+        try:
+            raw = win.evaluate_js(state_js)
+            if raw:
+                st = json.loads(raw) if isinstance(raw, str) else raw
+                if st.get("status") == "ready":
+                    # Verify that the signed-in Gmail belongs to the saved student email (not a previous user!)
+                    active_addr = ""
+                    try:
+                        active_addr = (win.evaluate_js(active_email_js) or "").strip().lower()
+                    except Exception:
+                        pass
+
+                    if mail_u and active_addr and active_addr != mail_u:
+                        if not switched_account:
+                            switched_account = True
+                            set_agent_signed_in(False)
+                            _wipe_service_cache_files(("*mail*.json",))
+                            try:
+                                win.load_url(_get_mail_logout_then_login_url(email_override=mail_u))
+                            except Exception:
+                                pass
+                            login_detected_at = 0.0
+                            deadline = time.time() + 14.0
+                            time.sleep(0.6)
+                            continue
+                        state = {"status": "needs_2fa", "href": cur_url}
+                        break
+
+                    state = st
+                    break
+        except Exception:
+            pass
+        time.sleep(0.15)
+
+    if state.get("status") == "auth_error":
+        set_agent_signed_in(False)
+        _hide_agent_quietly(win)
+    elif state.get("status") == "needs_2fa":
+        # Always pop open for 2FA phone verification so the user can approve normally
+        set_agent_signed_in(False)
+        _show_agent_front(win)
+        _start_mail_login_watcher()
+    elif state.get("status") == "login":
+        set_agent_signed_in(False)
+        if allow_popup:
+            _show_agent_front(win)
+            _start_mail_login_watcher()
+        else:
+            _hide_agent_quietly(win)
+    elif state.get("status") == "ready":
+        set_agent_signed_in(True, state.get("base", ""))
+    return win, state, is_fresh
+
+
+def _start_mail_login_watcher():
+    if _mail_agent_state["watcher_active"]:
+        return
+    _mail_agent_state["watcher_active"] = True
+
+    def _watch():
+        try:
+            state_js = build_gmail_state_js()
+            active_email_js = _get_gmail_active_email_js()
+            cred = get_cred("mail")
+            mail_u = (cred.get("username") or "").strip().lower()
+            mail_p = cred.get("password") or ""
+            if mail_p == "agent_session":
+                mail_p = ""
+            login_js = _build_gmail_login_js(mail_u, mail_p) if (mail_u or mail_p) else ""
+
+            deadline = time.time() + 300.0
+            while time.time() < deadline:
+                win = _mail_agent_state["win"]
+                if win is None:
+                    return
+                try:
+                    cur_url = (win.get_current_url() or "").lower()
+                    if login_js and "accounts.google.com" in cur_url and "/challenge/" not in cur_url:
+                        win.evaluate_js(login_js)
+                    elif "mail.google.com/mail/" in cur_url:
+                        raw = win.evaluate_js(state_js)
+                        st = json.loads(raw) if isinstance(raw, str) else (raw or {})
+                        if st.get("status") == "ready":
+                            active_addr = (win.evaluate_js(active_email_js) or "").strip().lower()
+                            if not mail_u or not active_addr or active_addr == mail_u:
+                                time.sleep(0.6)
+                                run_mail_agent_sync(allow_popup=False, trigger_refresh=False)
+                                return
+                except Exception:
+                    pass
+                time.sleep(0.6)
+        finally:
+            _mail_agent_state["watcher_active"] = False
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+
+def run_mail_agent_sync(allow_popup=False, trigger_refresh=True, cred_override=None):
+    saved = _clean_saved_status()
+    cached = _safe_mail_cache(saved=saved)
+    if cred_override is None and not saved.get("mail"):
+        return {"ok": False, "message": "Save College Mail credentials first.", "data": cached}
+    if not _mail_agent_lock.acquire(blocking=False):
+        return {"ok": False, "message": "Mail Agent sync already running...", "data": cached}
+
+    win = None
+    keep_visible = False
+    try:
+        win, state, is_fresh = _ensure_mail_agent_window(allow_popup=allow_popup, cred_override=cred_override)
+        if state.get("status") == "auth_error":
+            return {"ok": False, "auth_error": True, "service": "mail", "service_label": SERVICE_LABELS["mail"], "message": "The username or password for College Mail is wrong.", "data": cached}
+        if state.get("status") == "needs_2fa":
+            keep_visible = True
+            return {"ok": False, "needs_login": True, "needs_2fa": True, "message": "Approve Google 2FA on your phone in the opened window — Mail will sync & hide automatically.", "data": cached}
+        if state.get("status") == "login":
+            keep_visible = bool(allow_popup)
+            return {"ok": False, "needs_login": True, "message": "Complete Google sign-in in the opened window — Mail will sync automatically." if allow_popup else "Click Sync on College Mail once to complete Google verification.", "data": cached}
+        if win is None or state.get("status") != "ready":
+            seen_url = (state.get("href") or "blank")[:60]
+            save_mail_debug({"error": "not_ready", "state": state})
+            return {"ok": False, "message": f"Mail Agent timed out ({seen_url}). Try Sync again.", "data": cached}
+
+        if trigger_refresh and not is_fresh:
+            try:
+                win.evaluate_js(build_gmail_refresh_js())
+                time.sleep(0.3)
+                load_js = _is_gmail_loading_js()
+                wait_until = time.time() + 1.1
+                while time.time() < wait_until:
+                    if not win.evaluate_js(load_js):
+                        break
+                    time.sleep(0.15)
+            except Exception:
+                pass
+
+        scraped = None
+        scrape_js = build_gmail_scrape_js()
+        for _ in range(8):
+            try:
+                raw = win.evaluate_js(scrape_js)
+                if raw:
+                    scraped = json.loads(raw) if isinstance(raw, str) else raw
+                    if scraped.get("rows"):
+                        break
+            except Exception:
+                pass
+            time.sleep(0.15)
+
+        rows = (scraped or {}).get("rows", [])
+        gmail_base = (scraped or {}).get("base") or state.get("base") or "https://mail.google.com/mail/u/0/"
+        if not rows:
+            save_mail_debug({"error": "zero_rows", "state": state, "scraped": scraped})
+            return {"ok": False, "message": "Gmail loaded, but 0 inbox rows were readable. Click Sync once more.", "data": cached}
+
+        fresh = ingest_scraped_mails(rows, gmail_base=gmail_base)
+        msg = f"Synced {len(rows)} inbox rows • 0 today, {fresh['yesterday_count']} yesterday." if fresh["today_count"] == 0 else f"Mail Agent synced • {fresh['today_count']} today ({fresh['unread_count']} unread)"
+        return {"ok": True, "message": msg, "data": fresh}
+    except Exception as e:
+        save_mail_debug({"error": str(e)})
+        return {"ok": False, "message": f"Mail Agent error: {str(e)[:110]}", "data": cached}
+    finally:
+        if win is not None and not keep_visible:
+            _hide_agent_quietly(win)
+        _mail_agent_lock.release()
+
+
+def run_mail_agent_fetch_body(uid, legacy_id="", subject=""):
+    if not _clean_saved_status().get("mail"):
+        return {"ok": False, "message": "Save College Mail credentials first."}
+    if not _mail_agent_lock.acquire(timeout=8.0):
+        return {"ok": False, "message": "Mail Agent is busy syncing. Try again in a moment."}
+    win = None
+    keep_visible = False
+    try:
+        win, state, _ = _ensure_mail_agent_window(allow_popup=True)
+        if state.get("status") == "auth_error":
+            return {"ok": False, "auth_error": True, "service": "mail", "service_label": SERVICE_LABELS["mail"], "message": "The username or password for College Mail is wrong."}
+        if state.get("status") in ("login", "needs_2fa"):
+            keep_visible = True
+            return {"ok": False, "needs_login": True, "message": "Approve Google sign-in / 2FA in the opened window first."}
+        if win is None or state.get("status") != "ready":
+            return {"ok": False, "message": "Could not load full email from Mail Agent."}
+
+        nav_js = f"window.location.hash = {json.dumps('#inbox/' + legacy_id)};" if legacy_id else f"window.location.hash = {json.dumps('#search/' + quote(subject))};"
+        win.evaluate_js(nav_js)
+        read_js = build_gmail_read_body_js()
+        parsed = None
+        for _ in range(16):
+            time.sleep(0.18)
+            try:
+                raw = win.evaluate_js(read_js)
+                if raw:
+                    parsed = json.loads(raw) if isinstance(raw, str) else raw
+                    if parsed and parsed.get("body_text"):
+                        break
+            except Exception:
+                pass
+        try:
+            win.evaluate_js("window.location.hash = '#inbox';")
+        except Exception:
+            pass
+        if not parsed or not parsed.get("body_text"):
+            return {"ok": False, "message": "Could not read message body. Click Go to Mail to view in Gmail."}
+        item, fresh = update_mail_full_body(uid, parsed.get("body_text", ""), html_links=parsed.get("links", []), attachments=parsed.get("attachments", []))
+        return {"ok": True, "item": item, "data": fresh}
+    except Exception as e:
+        return {"ok": False, "message": f"Body load error: {str(e)[:100]}"}
+    finally:
+        if win is not None and not keep_visible:
+            _hide_agent_quietly(win)
+        _mail_agent_lock.release()
+
+
+def mail_agent_worker():
+    while True:
+        time.sleep(300)
+        try:
+            if _mail_agent_state["win"] is None or not _clean_saved_status().get("mail"):
+                continue
+            cache = get_daily_mail_cache()
+            with wifi_lock:
+                is_online = wifi_status_cache.get("state") == "connected"
+            if is_online and cache.get("agent_signed_in"):
+                run_mail_agent_sync(allow_popup=False, trigger_refresh=True)
+        except Exception:
+            pass
+
+
+# ---------------- Interactive Portal Helpers (Used for Normal Open & 2FA Fallback) ----------------
+
+def _open_fedena_interactive_window(cred):
+    win = webview.create_window("Fedena Portal", "https://fedena.rajagiri.edu/", width=1100, height=750)
+    attempted = {"done": False}
+    scrape_js = build_scrape_js()
+    login_js = f"""
+    (function() {{
+        if (window.__hubFedenaLoginSent) return "already_sent";
+        const p = document.querySelector('#user_password, input[name="user[password]"], input[type="password"]');
+        if (!p) return "not_login_page";
+        const form = p.closest('form');
+        const u = (form && form.querySelector('#user_username, input[name="user[username]"], input[type="text"]')) || document.querySelector('#user_username, input[name="user[username]"]');
+        if (!u) return "not_login_page";
+        window.__hubFedenaLoginSent = true;
+        const setVal = (el, val) => {{ el.focus(); el.value = val; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); }};
+        setVal(u, {json.dumps(cred["username"])}); setVal(p, {json.dumps(cred["password"])});
+        const btn = form && form.querySelector('input[type="submit"], button[type="submit"], .submit');
+        if (btn) btn.click(); else if (form) form.submit();
+        return "submitted";
+    }})();
+    """
+
+    def on_loaded():
+        def _worker():
+            time.sleep(0.25)
+            if not attempted["done"]:
+                try:
+                    if win.evaluate_js(login_js) == "submitted":
+                        attempted["done"] = True
+                        return
+                except Exception:
+                    pass
+            try:
+                raw = win.evaluate_js(scrape_js)
+                if raw:
+                    parsed = json.loads(raw) if isinstance(raw, str) else raw
+                    if parsed and parsed.get("subjects"):
+                        parsed["last_synced"] = datetime.now().strftime("%I:%M %p").lstrip("0")
+                        save_fedena_cache(parsed)
+            except Exception:
+                pass
+        threading.Thread(target=_worker, daemon=True).start()
+
+    win.events.loaded += on_loaded
+    return win
+
+
+def _open_moodle_interactive_window(cred, target_url=MOODLE_MY_URL):
+    win = webview.create_window("Moodle LMS", target_url, width=1150, height=760)
+    attempted = {"done": False}
+    login_js = build_moodle_login_js(cred["username"], cred["password"])
+    fix_js = build_moodle_fix_js()
+
+    def on_loaded():
+        def _worker():
+            time.sleep(0.25)
+            if not attempted["done"]:
+                try:
+                    if win.evaluate_js(login_js) in ("submitted", "auth_error"):
+                        attempted["done"] = True
+                        return
+                except Exception:
+                    pass
+            try:
+                win.evaluate_js(fix_js)
+            except Exception:
+                pass
+        threading.Thread(target=_worker, daemon=True).start()
+
+    win.events.loaded += on_loaded
+    return win
+
+
+# ---------------- Fast Selective Auto-Sync Orchestrator ----------------
+
+def _set_startup_step(name, status, message="", auth_error=False):
+    with _startup_sync_lock:
+        _startup_sync_state["steps"][name] = status
+        if message:
+            _startup_sync_state["messages"][name] = message
+        if auth_error:
+            _startup_sync_state["auth_errors"][name] = message or f"The username or password for {SERVICE_LABELS.get(name, name)} is wrong."
+
+
+def _get_startup_sync_snapshot():
+    saved = _clean_saved_status()
+    with _startup_sync_lock:
+        snap = {
+            "ok": True,
+            "running": _startup_sync_state["running"],
+            "loader_ready": _startup_sync_state["loader_ready"],
+            "completed_ts": _startup_sync_state["completed_ts"],
+            "steps": dict(_startup_sync_state["steps"]),
+            "messages": dict(_startup_sync_state["messages"]),
+            "auth_errors": dict(_startup_sync_state["auth_errors"]),
+        }
+    moodle_data = _safe_moodle_cache(saved=saved)
+    snap["fedena"] = _safe_fedena_cache(saved=saved)
+    snap["moodle"] = moodle_data
+    snap["calendar"] = _calendar_with_moodle(moodle_data, saved=saved)
+    snap["mail"] = _safe_mail_cache(saved=saved)
+    return snap
+
+
+def start_startup_sync(force=False, allow_mail_popup=False, target_services=None, wifi_creds_changed=False):
+    saved = _clean_saved_status()
+    if not saved.get("wifi"):
+        return False
+    targets = {k for k in (VAULT_SERVICES if target_services is None else target_services) if k in VAULT_SERVICES and saved.get(k)}
+    if not targets:
+        return False
+
+    now = time.time()
+    with _startup_sync_lock:
+        if _startup_sync_state["running"]:
+            return False
+        if not force and (now - _startup_sync_state["completed_ts"] < _STARTUP_SYNC_COOLDOWN):
+            return False
+        _startup_sync_state["running"] = True
+        _startup_sync_state["loader_ready"] = False
+        _startup_sync_state["started_ts"] = now
+        _startup_sync_state["steps"] = {
+            "wifi": "syncing",
+            "fedena": "queued" if "fedena" in targets else "skipped",
+            "moodle": "queued" if "lms" in targets else "skipped",
+            "mail": "queued" if "mail" in targets else "skipped",
+        }
+        _startup_sync_state["messages"] = {}
+        _startup_sync_state["auth_errors"] = {}
+
+    def _orchestrate():
+        try:
+            # Step 1: Ultra-fast connectivity check (~60ms TLS probe avoids blocking on netsh/ping)
+            wifi_ok = False
+            with wifi_lock:
+                cached_w = dict(wifi_status_cache)
+
+            if not wifi_creds_changed and (
+                (cached_w.get("state") == "connected" and (time.time() - cached_w.get("updated_at", 0.0)) < 35.0)
+                or _fast_tls_reachable()
+            ):
+                wifi_ok = True
+                _set_startup_step("wifi", "done", "Online")
+                _trigger_async_wifi_refresh(force=False)
+            else:
+                wifi_session["manual_disconnect"] = False
+                preferred = _clean_settings()["campus_ssid"]
+                if wifi_creds_changed:
+                    ok_w, msg_w, _ = _connect_wifi_serialized(target_ssid=preferred)
+                    if ok_w:
+                        wifi_ok = True
+                        _set_startup_step("wifi", "done", msg_w or "Connected")
+                    elif _is_auth_failure(msg_w):
+                        _set_startup_step("wifi", "auth_error", "The username or password for Rajagiri Wi-Fi is wrong.", auth_error=True)
+                    else:
+                        wifi_ok = _fast_tls_reachable()
+                        _set_startup_step("wifi", "done" if wifi_ok else "offline", msg_w or "Offline")
+                        _trigger_async_wifi_refresh(force=True)
+                else:
+                    ok_w, msg_w = ensure_internet(fast=True, try_portal_login=True)
+                    if ok_w:
+                        wifi_ok = True
+                        _set_startup_step("wifi", "done", "Online")
+                    elif _is_auth_failure(msg_w):
+                        _set_startup_step("wifi", "auth_error", "The username or password for Rajagiri Wi-Fi is wrong.", auth_error=True)
+                    else:
+                        _set_startup_step("wifi", "offline", msg_w or "Offline")
+
+            if not wifi_ok:
+                for k, svc in (("fedena", "fedena"), ("moodle", "lms"), ("mail", "mail")):
+                    if svc in targets:
+                        _set_startup_step(k, "skipped", "Connect to Wi-Fi first")
+                return
+
+            # Step 2: Sync Fedena, Moodle, and Mail in parallel (with automatic 2FA popup fallback)
+            def _sync_fedena_task():
+                cred = get_cred("fedena")
+                if not cred.get("username") or not cred.get("password"):
+                    _set_startup_step("fedena", "skipped")
+                    return
+                if not fedena_sync_lock.acquire(blocking=False):
+                    _set_startup_step("fedena", "done")
+                    return
+                _set_startup_step("fedena", "syncing")
+                try:
+                    res = sync_fedena_http(cred["username"], cred["password"])
+                    msg = res.get("message", "")
+                    if res.get("ok"):
+                        _set_startup_step("fedena", "done", msg or "Synced")
+                    elif _is_2fa_challenge(msg):
+                        _open_fedena_interactive_window(cred)
+                        _set_startup_step("fedena", "needs_login", "Complete Fedena 2FA in the opened window.")
+                    elif _is_auth_failure(msg):
+                        _set_startup_step("fedena", "auth_error", "The username or password for Fedena ERP is wrong.", auth_error=True)
+                    else:
+                        _set_startup_step("fedena", "error", msg or "Sync failed")
+                except Exception as e:
+                    _set_startup_step("fedena", "error", str(e)[:80])
+                finally:
+                    fedena_sync_lock.release()
+
+            def _sync_moodle_task():
+                cred = get_cred("lms")
+                if not cred.get("username") or not cred.get("password"):
+                    _set_startup_step("moodle", "skipped")
+                    return
+                if not moodle_sync_lock.acquire(blocking=False):
+                    _set_startup_step("moodle", "done")
+                    return
+                _set_startup_step("moodle", "syncing")
+                try:
+                    res = sync_moodle_http(cred["username"], cred["password"])
+                    msg = res.get("message", "")
+                    if res.get("ok"):
+                        _set_startup_step("moodle", "done", msg or "Synced")
+                    elif _is_2fa_challenge(msg):
+                        _open_moodle_interactive_window(cred)
+                        _set_startup_step("moodle", "needs_login", "Complete Moodle 2FA in the opened window.")
+                    elif _is_auth_failure(msg):
+                        _set_startup_step("moodle", "auth_error", "The username or password for Moodle LMS is wrong.", auth_error=True)
+                    else:
+                        _set_startup_step("moodle", "error", msg or "Sync failed")
+                except Exception as e:
+                    _set_startup_step("moodle", "error", str(e)[:80])
+                finally:
+                    moodle_sync_lock.release()
+
+            def _sync_mail_task():
+                _set_startup_step("mail", "syncing")
+                try:
+                    res = run_mail_agent_sync(allow_popup=allow_mail_popup, trigger_refresh=True)
+                    if res.get("auth_error"):
+                        _set_startup_step("mail", "auth_error", "The username or password for College Mail is wrong.", auth_error=True)
+                    elif res.get("needs_2fa") or res.get("needs_login"):
+                        _set_startup_step("mail", "needs_login", res.get("message", ""))
+                    elif res.get("ok"):
+                        _set_startup_step("mail", "done", res.get("message", "Synced"))
+                    else:
+                        _set_startup_step("mail", "error", res.get("message", "Sync failed"))
+                except Exception as e:
+                    _set_startup_step("mail", "error", str(e)[:80])
+
+            fast_threads = []
+            if "fedena" in targets:
+                fast_threads.append(threading.Thread(target=_sync_fedena_task, daemon=True))
+            if "lms" in targets:
+                fast_threads.append(threading.Thread(target=_sync_moodle_task, daemon=True))
+            mail_thread = threading.Thread(target=_sync_mail_task, daemon=True) if "mail" in targets else None
+
+            for t in fast_threads:
+                t.start()
+            if mail_thread:
+                mail_thread.start()
+
+            for t in fast_threads:
+                t.join(timeout=6.0)
+            if mail_thread:
+                mail_thread.join(timeout=1.2)
+
+            with _startup_sync_lock:
+                _startup_sync_state["loader_ready"] = True
+
+            if mail_thread and mail_thread.is_alive():
+                mail_thread.join(timeout=18.0)
+        finally:
+            with _startup_sync_lock:
+                _startup_sync_state["loader_ready"] = True
+                _startup_sync_state["running"] = False
+                _startup_sync_state["completed_ts"] = time.time()
+
+    threading.Thread(target=_orchestrate, daemon=True).start()
+    return True
+
+
+@app.errorhandler(Exception)
+def handle_error(e):
+    if request.path.startswith("/api/"):
+        return jsonify({"ok": False, "message": f"Server error: {e}"}), 500
+    return f"<pre style='color:#ff6b6b;background:#08090c;padding:20px;font-family:monospace'>{traceback.format_exc()}</pre>", 500
+
+
+def ensure_internet(fast=True, try_portal_login=True):
+    if not _clean_saved_status().get("wifi"):
+        return False, "Connect to Rajagiri Wi-Fi first. Enter your Wi-Fi credentials in Credentials Vault."
+    if fast:
+        with wifi_lock:
+            cached = dict(wifi_status_cache)
+        if cached.get("state") == "connected" and (time.time() - cached.get("updated_at", 0.0)) < 35.0:
+            return True, ""
+        if _fast_tls_reachable():
+            _trigger_async_wifi_refresh(force=False)
+            return True, ""
+
+    preferred = canonical_ssid(get_setting("campus_ssid", "Auto"))
+    status = _refresh_wifi_cache(force=True)
+    if status["state"] == "connected":
+        return True, ""
+    if try_portal_login and not wifi_session["manual_disconnect"]:
+        if status["state"] == "login_needed" or get_campus_signal_map():
+            ok, msg, _ = _connect_wifi_serialized(target_ssid=preferred)
+            return ok, msg
+    return False, "Wi-Fi is not connected. Connect to Rajagiri Wi-Fi first."
+
+
+@app.route("/favicon.ico")
+def favicon():
+    return "", 204
+
+
+@app.route("/api/wake", methods=["GET"])
+def api_wake():
+    win = main_win_ref["win"]
+    if win is None:
+        return jsonify({"ok": False}), 503
+
+    def _bring_to_front():
+        if not main_win_ref["centered"]:
+            cx, cy = _center_coords()
+            try:
+                win.move(cx, cy)
+            except Exception:
+                pass
+            main_win_ref["centered"] = True
+        for fn in (win.restore, win.show):
+            try:
+                fn()
+            except Exception:
+                pass
+        try:
+            win.on_top = True
+            time.sleep(0.08)
+            win.on_top = False
+        except Exception:
+            pass
+        if _clean_saved_status().get("wifi"):
+            start_startup_sync(force=False, allow_mail_popup=False)
+
+    threading.Thread(target=_bring_to_front, daemon=True).start()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/quit", methods=["GET", "POST"])
+def api_quit():
+    main_win_ref["quitting"] = True
+
+    def _shutdown_windows():
+        for w in (_mail_agent_state.get("win"), main_win_ref.get("win")):
+            if w is not None:
+                try:
+                    w.destroy()
+                except Exception:
+                    pass
+
+    threading.Thread(target=_shutdown_windows, daemon=True).start()
+    return jsonify({"ok": True})
+
+
+@app.route("/")
+def index():
+    users = get_all_usernames()
+    mail_cred = get_cred("mail")
+    saved = _clean_saved_status(mail_cred=mail_cred)
+    profile = _get_student_profile()
+    moodle_data = _safe_moodle_cache(saved=saved)
+    mail_addr = (mail_cred.get("username") or "").strip() if saved.get("mail") else ""
+
+    return render_template(
+        "index.html",
+        users=users,
+        saved=saved,
+        settings=_clean_settings(),
+        student_name=profile["name"],
+        student_course=profile["course"],
+        student_semester=profile["semester"],
+        mail_email=mail_addr or "username@rajagiri.edu",
+        mail_cache=_safe_mail_cache(saved=saved),
+        fedena_cache=_safe_fedena_cache(saved=saved),
+        moodle_cache=moodle_data,
+        calendar_data=_calendar_with_moodle(moodle_data, saved=saved),
+        hub_token=HUB_API_TOKEN,
+        vault_security=get_vault_security_status(),
+        needs_setup=_needs_initial_setup(saved=saved),
+    )
+
+
+@app.route("/api/startup-sync", methods=["GET", "POST"])
+def api_startup_sync():
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        start_startup_sync(force=bool(body.get("force", False)), allow_mail_popup=bool(body.get("allow_mail_popup", False)))
+    return jsonify(_get_startup_sync_snapshot())
+
+
+def _save_profile_and_creds(data, require_name=False):
+    old_creds = {s: get_cred(s) for s in VAULT_SERVICES}
+    saved_before = _clean_saved_status(mail_cred=old_creds["mail"])
+
+    full_name = str(data.get("full_name") or "").strip()[:60]
+    if require_name and not full_name:
+        return None, ("full_name", "Enter your full name.")
+
+    course = str(data.get("course") or "").strip()
+    semester = str(data.get("semester") or "").strip()
+
+    wifi_u = str(data.get("wifi_user") or "").strip()
+    wifi_p = str(data.get("wifi_pass") or "")
+    will_have_wifi = saved_before.get("wifi") or bool(wifi_u and wifi_p)
+
+    other_provided = any(
+        bool(str(data.get(f"{s}_user") or "").strip() or str(data.get(f"{s}_pass") or ""))
+        for s in ("fedena", "lms", "mail")
+    )
+    if (require_name or other_provided) and not will_have_wifi:
+        if not wifi_u:
+            return None, ("wifi_user", "Rajagiri Wi-Fi is required first. Enter your Wi-Fi username and password before saving other services.")
+        return None, ("wifi_pass", "Enter your Rajagiri Wi-Fi password to connect Wi-Fi first.")
+
+    pending = {}
+    updated_services = []
+    for svc in VAULT_SERVICES:
+        u = str(data.get(f"{svc}_user") or "").strip()
+        p = str(data.get(f"{svc}_pass") or "")
+        existing = old_creds[svc]
+        existing_u = (existing.get("username") or "").strip()
+        existing_pw = "" if (svc == "mail" and existing["password"] == "agent_session") else existing["password"]
+
+        if not u and not p:
+            continue
+        if svc == "mail" and u and not _EMAIL_RE.match(u):
+            return None, ("mail_user", "College Mail must end with @rajagiri.edu.")
+        if p and not u:
+            return None, (f"{svc}_user", f"Enter username for {SERVICE_LABELS[svc]}.")
+        if u and not p and not existing_pw:
+            return None, (f"{svc}_pass", f"Enter password for {SERVICE_LABELS[svc]}.")
+
+        final_p = p if p else existing_pw
+        if u != existing_u or (p and p != existing_pw) or not existing_pw:
+            pending[svc] = (u, final_p)
+            updated_services.append(svc)
+
+    if "full_name" in data and (full_name or not require_name):
+        set_setting("student_name", full_name)
+    if course in ALLOWED_COURSES:
+        set_setting("student_course", course)
+    if semester in ALLOWED_SEMESTERS:
+        set_setting("student_semester", semester)
+    for svc, (u, final_p) in pending.items():
+        save_cred(svc, u, final_p)
+
+    new_mail = get_cred("mail")
+    new_wifi = get_cred("wifi")
+    new_fedena = get_cred("fedena")
+    new_lms = get_cred("lms")
+    saved_after = _clean_saved_status(mail_cred=new_mail)
+    if saved_after.get("wifi"):
+        set_setting("setup_completed", "1")
+
+    # Account-switch isolation: wipe previous student's cache & force Google logout when email changes
+    mail_user_changed = (new_mail.get("username") or "").strip().lower() != (old_creds["mail"].get("username") or "").strip().lower()
+    if mail_user_changed:
+        _reset_mail_agent_session(clear_cache_file=True, force_logout=True)
+    if (new_fedena.get("username") or "").strip().lower() != (old_creds["fedena"].get("username") or "").strip().lower():
+        try:
+            save_fedena_cache(dict(_EMPTY_FEDENA_CACHE))
+        except Exception:
+            pass
+    if (new_lms.get("username") or "").strip().lower() != (old_creds["lms"].get("username") or "").strip().lower():
+        _wipe_service_cache_files(("*moodle*.json",))
+
+    wifi_changed = (
+        (new_wifi.get("username") or "") != (old_creds["wifi"].get("username") or "")
+        or (new_wifi.get("password") or "") != (old_creds["wifi"].get("password") or "")
+    )
+
+    sync_targets = updated_services if updated_services else [k for k in VAULT_SERVICES if saved_after.get(k)]
+    started_sync = False
+    if sync_targets and saved_after.get("wifi"):
+        started_sync = start_startup_sync(
+            force=True,
+            allow_mail_popup=mail_user_changed,
+            target_services=sync_targets,
+            wifi_creds_changed=wifi_changed,
+        )
+
+    prof = _get_student_profile()
+    return {
+        "ok": True,
+        "status": "ok",
+        "student_name": prof["name"],
+        "student_course": prof["course"],
+        "student_semester": prof["semester"],
+        "saved": saved_after,
+        "updated_services": updated_services,
+        "started_sync": started_sync,
+        "mail_email": ((new_mail.get("username") or "").strip() if saved_after.get("mail") else "") or "username@rajagiri.edu",
+        "startup": _get_startup_sync_snapshot(),
+    }, None
+
+
+@app.route("/api/setup/complete", methods=["POST"])
+def api_setup_complete():
+    data = request.get_json(silent=True) or {}
+    res, err = _save_profile_and_creds(data, require_name=True)
+    if err:
+        return jsonify({"ok": False, "field": err[0], "message": err[1]}), 400
+    res["message"] = f"Welcome to Rajagiri Hub, {res['student_name']}!"
+    return jsonify(res)
+
+
+@app.route("/api/save", methods=["POST"])
+def api_save():
+    data = request.get_json(silent=True) or {}
+    res, err = _save_profile_and_creds(data, require_name=False)
+    if err:
+        return jsonify({"ok": False, "field": err[0], "message": err[1]}), 400
+    if res["updated_services"]:
+        names = ", ".join(SERVICE_LABELS[s] for s in res["updated_services"])
+        res["message"] = f"Saved {names}!"
+    else:
+        res["message"] = f"Welcome to Rajagiri Hub, {res['student_name']}!" if res["student_name"] else "Profile saved!"
+    return jsonify(res)
+
+
+@app.route("/api/vault/wipe", methods=["POST"])
+def api_vault_wipe():
+    wipe_all_credentials()
+    set_setting("setup_completed", "0")
+    set_setting("student_name", "")
+    set_setting("student_course", "MCA")
+    set_setting("student_semester", "Sem 2")
+    _wipe_all_local_caches()
+    return jsonify({
+        "ok": True, "message": "All saved credentials & cached data cleared.",
+        "saved": _clean_saved_status(), "student_name": "", "student_course": "MCA", "student_semester": "Sem 2",
+        "needs_setup": True, "calendar": _calendar_with_moodle(_EMPTY_MOODLE_CACHE, saved={}),
+    })
+
+
+# ---------------- Wi-Fi Routes ----------------
+
+@app.route("/api/wifi/status", methods=["GET"])
+def api_wifi_status():
+    force = request.args.get("force") == "1"
+    settings = _clean_settings()
+    if not _clean_saved_status().get("wifi"):
+        return jsonify(_unconfigured_wifi_status(settings=settings))
+
+    if force:
+        status = dict(_refresh_wifi_cache(force=True))
+    else:
+        with wifi_lock:
+            status = dict(wifi_status_cache)
+            age = time.time() - status.get("updated_at", 0.0)
+        if age > 12.0 or status.get("updated_at", 0.0) == 0.0 or status.get("state") == "unconfigured":
+            _trigger_async_wifi_refresh(force=True)
+
+    status.update({
+        "configured": True, "uptime_sec": _sync_session_timer(status), "settings": settings,
+        "last_speed_mbps": wifi_session["last_speed_mbps"], "last_switch_note": wifi_session["last_switch_note"],
+        "switching": wifi_session["switching"], "manual_disconnect": wifi_session["manual_disconnect"],
+    })
+    return jsonify(status)
+
+
+@app.route("/api/wifi/settings", methods=["POST"])
+def api_wifi_settings():
+    data = request.get_json(silent=True) or {}
+    for k in ("keep_alive", "auto_connect", "auto_switch"):
+        if k in data:
+            set_setting(k, "1" if data[k] else "0")
+    if "min_speed_mbps" in data:
+        try:
+            set_setting("min_speed_mbps", str(max(0.5, min(100.0, float(data["min_speed_mbps"])))))
+        except ValueError:
+            pass
+    if "campus_ssid" in data:
+        norm = canonical_ssid(data["campus_ssid"])
+        if norm in ALLOWED_SSID_PREFS:
+            set_setting("campus_ssid", norm)
+    return jsonify({"ok": True, "settings": _clean_settings()})
+
+
+@app.route("/api/wifi/connect", methods=["POST"])
+def api_wifi():
+    if not _clean_saved_status().get("wifi"):
+        return jsonify({"ok": False, "needs_creds": True, "service": "wifi", "message": "Save Rajagiri Wi-Fi credentials first."})
+    data = request.get_json(silent=True) or {}
+    target_net = canonical_ssid(data.get("network") or get_setting("campus_ssid", "Auto"))
+    if target_net not in ALLOWED_SSID_PREFS:
+        target_net = "Auto"
+    set_setting("campus_ssid", target_net)
+    wifi_session["manual_disconnect"] = False
+    ok, msg, active_net = _connect_wifi_serialized(target_ssid=target_net, force_switch=(target_net != "Auto"))
+    auth_err = (not ok) and _is_auth_failure(msg)
+    if not ok:
+        with wifi_lock:
+            wifi_session["last_switch_note"] = msg
+        _trigger_async_wifi_refresh(force=True)
+    return jsonify({
+        "ok": ok, "auth_error": auth_err, "service": "wifi", "service_label": SERVICE_LABELS["wifi"],
+        "message": "The username or password for Rajagiri Wi-Fi is wrong." if auth_err else msg, "active_network": active_net,
+    })
+
+
+@app.route("/api/wifi/disconnect", methods=["POST"])
+def api_wifi_disconnect():
+    wifi_session["manual_disconnect"] = True
+    ok, msg = disconnect_wifi(_active_wifi_cred().get("username", ""))
+    if ok:
+        now = time.time()
+        with wifi_lock:
+            wifi_session["connected_since"] = None
+            wifi_session["last_speed_mbps"] = None
+            wifi_session["last_switch_note"] = "Disconnected (Keep-Alive paused until you reconnect)."
+            wifi_status_cache.update({"state": "offline", "label": "Disconnected", "on_campus": False, "network_name": "Offline", "connected_ssid": "", "signal": "", "ping_ms": None, "updated_at": now})
+    return jsonify({"ok": ok, "message": msg})
+
+
+@app.route("/api/wifi/speedtest", methods=["POST"])
+def api_wifi_speedtest():
+    if not _clean_saved_status().get("wifi"):
+        return jsonify({"ok": False, "mbps": 0, "ping_ms": None, "message": "Save Wi-Fi credentials first."})
+    ok, mbps, ping, msg = run_speed_test(duration=2.5)
+    if ok and mbps > 0:
+        wifi_session["last_speed_mbps"] = mbps
+    return jsonify({"ok": ok, "mbps": mbps, "ping_ms": ping, "message": msg})
+
+
+@app.route("/api/wifi/smart-switch", methods=["POST"])
+def api_wifi_smart_switch():
+    if not _clean_saved_status().get("wifi"):
+        return jsonify({"ok": False, "message": "Save Wi-Fi credentials first."})
+    if not switch_lock.acquire(blocking=False):
+        return jsonify({"ok": False, "message": "Speed comparison already in progress..."})
+    try:
+        wifi_session["switching"] = True
+        wifi_session["manual_disconnect"] = False
+        cred = _active_wifi_cred()
+        settings = _clean_settings()
+        result = smart_switch_by_speed(cred["username"], cred["password"], preferred_net=settings["campus_ssid"], min_speed_mbps=settings["min_speed_mbps"], force_compare=True)
+        if result.get("mbps", 0) > 0:
+            wifi_session["last_speed_mbps"] = result["mbps"]
+        wifi_session["last_switch_note"] = result["message"]
+        wifi_session["last_switch_ts"] = time.time()
+        if result["ok"]:
+            _mark_connected_fast(result["active_network"])
+        elif _is_auth_failure(result.get("message", "")):
+            result.update({"auth_error": True, "service": "wifi", "service_label": SERVICE_LABELS["wifi"], "message": "The username or password for Rajagiri Wi-Fi is wrong."})
+        return jsonify(result)
+    finally:
+        wifi_session["switching"] = False
+        switch_lock.release()
+
+
+# ---------------- Fedena ERP Routes ----------------
+
+@app.route("/api/fedena/open", methods=["POST"])
+def api_fedena():
+    cred = get_cred("fedena")
+    if not cred["username"] or not cred["password"]:
+        return jsonify({"ok": False, "needs_creds": True, "service": "fedena", "message": "Save Fedena credentials in Vault first."})
+    ok, err = ensure_internet()
+    if not ok:
+        return jsonify({"ok": False, "message": err})
+    _open_fedena_interactive_window(cred)
+    return jsonify({"ok": True, "message": "Opening Fedena..."})
+
+
+@app.route("/api/fedena/data", methods=["GET"])
+def api_fedena_data():
+    return jsonify({"ok": True, "data": _safe_fedena_cache()})
+
+
+@app.route("/api/fedena/sync", methods=["POST"])
+def api_fedena_sync():
+    cred = get_cred("fedena")
+    if not cred.get("username") or not cred.get("password"):
+        return jsonify({"ok": False, "needs_creds": True, "service": "fedena", "message": "Save Fedena credentials first.", "data": _EMPTY_FEDENA_CACHE})
+    ok, err = ensure_internet()
+    if not ok:
+        return jsonify({"ok": False, "message": err, "data": _safe_fedena_cache()})
+    if not fedena_sync_lock.acquire(blocking=False):
+        return jsonify({"ok": False, "message": "Fedena sync already running...", "data": _safe_fedena_cache()})
+    try:
+        res = sync_fedena_http(cred.get("username", ""), cred.get("password", ""))
+        msg = res.get("message", "")
+        if not res.get("ok") and _is_2fa_challenge(msg):
+            _open_fedena_interactive_window(cred)
+            res.update({"needs_2fa": True, "message": "Fedena requested verification — complete it in the opened window to sync."})
+        elif not res.get("ok") and _is_auth_failure(msg):
+            res.update({"auth_error": True, "service": "fedena", "service_label": SERVICE_LABELS["fedena"], "message": "The username or password for Fedena ERP is wrong."})
+        return jsonify(res)
+    finally:
+        fedena_sync_lock.release()
+
+
+@app.route("/api/fedena/prefs", methods=["POST"])
+def api_fedena_prefs():
+    body = request.get_json(silent=True) or {}
+    return jsonify({"ok": True, "data": update_fedena_prefs(include_od=body.get("include_od"), target_pct=body.get("target_pct"))})
+
+
+# ---------------- Moodle LMS Routes ----------------
+
+@app.route("/api/lms/open", methods=["POST"])
+def api_lms():
+    body = request.get_json(silent=True) or {}
+    req_url = str(body.get("url") or "").strip()
+    if req_url.startswith(("http://", "https://")) and not req_url.startswith("https://lms.rajagiri.edu"):
+        ok, err = ensure_internet()
+        if not ok:
+            return jsonify({"ok": False, "message": err})
+        webbrowser.open(req_url)
+        return jsonify({"ok": True, "message": "Opening external link in browser..."})
+
+    cred = get_cred("lms")
+    if not cred["username"] or not cred["password"]:
+        return jsonify({"ok": False, "needs_creds": True, "service": "lms", "message": "Save Moodle LMS credentials in Vault first."})
+    ok, err = ensure_internet()
+    if not ok:
+        return jsonify({"ok": False, "message": err})
+
+    target_url = req_url if req_url.startswith("https://lms.rajagiri.edu") else MOODLE_MY_URL
+    _open_moodle_interactive_window(cred, target_url=target_url)
+    return jsonify({"ok": True, "message": "Opening Moodle LMS..."})
+
+
+@app.route("/api/moodle/data", methods=["GET"])
+def api_moodle_data():
+    return jsonify({"ok": True, "data": _safe_moodle_cache()})
+
+
+@app.route("/api/moodle/sync", methods=["POST"])
+def api_moodle_sync():
+    cred = get_cred("lms")
+    if not cred.get("username") or not cred.get("password"):
+        return jsonify({"ok": False, "needs_creds": True, "service": "lms", "message": "Save Moodle LMS credentials first.", "data": _EMPTY_MOODLE_CACHE})
+    ok, err = ensure_internet()
+    if not ok:
+        return jsonify({"ok": False, "message": err, "data": _safe_moodle_cache()})
+    if not moodle_sync_lock.acquire(blocking=False):
+        return jsonify({"ok": False, "message": "Moodle sync already running...", "data": _safe_moodle_cache()})
+    try:
+        res = sync_moodle_http(cred.get("username", ""), cred.get("password", ""))
+        msg = res.get("message", "")
+        if res.get("ok") and isinstance(res.get("data"), dict):
+            res["calendar"] = _calendar_with_moodle(res["data"])
+        elif not res.get("ok") and _is_2fa_challenge(msg):
+            _open_moodle_interactive_window(cred)
+            res.update({"needs_2fa": True, "message": "Moodle requested verification — complete it in the opened window."})
+        elif not res.get("ok") and _is_auth_failure(msg):
+            res.update({"auth_error": True, "service": "lms", "service_label": SERVICE_LABELS["lms"], "message": "The username or password for Moodle LMS is wrong."})
+        return jsonify(res)
+    finally:
+        moodle_sync_lock.release()
+
+
+@app.route("/api/moodle/course", methods=["POST"])
+def api_moodle_course():
+    body = request.get_json(silent=True) or {}
+    force = bool(body.get("force", False))
+    cred = get_cred("lms")
+    if force:
+        ok, err = ensure_internet()
+        if not ok:
+            return jsonify({"ok": False, "message": err})
+    res = fetch_course_modules(cred.get("username", ""), cred.get("password", ""), body.get("course_id", 0), course_name=body.get("course_name", ""), course_url=body.get("course_url", ""), force=force)
+    if not res.get("ok") and not force and "credentials" not in str(res.get("message", "")).lower():
+        ok, _ = ensure_internet()
+        if ok:
+            res = fetch_course_modules(cred.get("username", ""), cred.get("password", ""), body.get("course_id", 0), course_name=body.get("course_name", ""), course_url=body.get("course_url", ""), force=True)
+    return jsonify(res)
+
+
+@app.route("/api/moodle/download", methods=["POST"])
+def api_moodle_download():
+    ok, err = ensure_internet()
+    if not ok:
+        return jsonify({"ok": False, "message": err})
+    body = request.get_json(silent=True) or {}
+    cred = get_cred("lms")
+    return jsonify(download_moodle_resource(cred.get("username", ""), cred.get("password", ""), body.get("course_id", 0), body.get("course_name", ""), body.get("module_name", ""), body.get("item_id", ""), body.get("item_name", ""), body.get("item_url", "")))
+
+
+@app.route("/api/moodle/open-local", methods=["POST"])
+def api_moodle_open_local():
+    body = request.get_json(silent=True) or {}
+    mode = str(body.get("mode", "file")).lower()
+    target = get_subject_notes_folder(body.get("course_name", "Course")) if mode == "subject_folder" else str(body.get("path") or "").strip()
+    if not target or not os.path.exists(target) or not is_safe_notes_path(target):
+        return jsonify({"ok": False, "message": "Local note/folder not found. Download it first."})
+    try:
+        os.startfile(os.path.dirname(target) if (mode == "folder" and os.path.isfile(target)) else target)
+        return jsonify({"ok": True, "message": f"Opened {os.path.basename(target)}"})
+    except Exception as e:
+        return jsonify({"ok": False, "message": f"Could not open file: {e}"})
+
+
+@app.route("/api/moodle/video/resolve", methods=["POST"])
+def api_moodle_video_resolve():
+    body = request.get_json(silent=True) or {}
+    cred = get_cred("lms")
+    return jsonify(resolve_moodle_video(cred.get("username", ""), cred.get("password", ""), body.get("item_url", ""), item_name=body.get("item_name", ""), item_key=body.get("item_key", "")))
+
+
+@app.route("/api/moodle/video/local", methods=["GET"])
+def api_moodle_video_local():
+    path = get_downloads_map().get(request.args.get("key", ""), "")
+    if not path or not os.path.isfile(path) or not is_safe_notes_path(path):
+        return "Not found", 404
+    return send_file(path, conditional=True)
+
+
+@app.route("/api/moodle/video/stream", methods=["GET"])
+def api_moodle_video_stream():
+    cred = get_cred("lms")
+    resp, err = open_moodle_video_stream(cred.get("username", ""), cred.get("password", ""), request.args.get("url", ""), range_header=request.headers.get("Range"))
+    if err or resp is None:
+        return err or "Stream error", 502
+    out_headers = {h: resp.headers.get(h) for h in ("Content-Range", "Accept-Ranges", "Content-Length") if resp.headers.get(h)}
+    ctype = resp.headers.get("Content-Type") or "video/mp4"
+    status_code = getattr(resp, "status", 200) or 200
+
+    def _generate():
+        try:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+    return Response(stream_with_context(_generate()), status=status_code, headers=out_headers, content_type=ctype)
+
+
+# ---------------- College Mail & Calendar Routes ----------------
+
+@app.route("/api/mail/open", methods=["POST"])
+def api_mail():
+    if not _clean_saved_status().get("mail"):
+        return jsonify({"ok": False, "needs_creds": True, "service": "mail", "message": "Save College Mail credentials in Vault first."})
+    ok, err = ensure_internet()
+    if not ok:
+        return jsonify({"ok": False, "message": err})
+    body = request.get_json(silent=True) or {}
+    view = str(body.get("view", "inbox")).lower()
+    email_addr = _active_mail_email()
+    base = f"https://mail.google.com/mail/u/?authuser={quote(email_addr)}" if email_addr else "https://mail.google.com/mail/u/0/"
+    label = email_addr or "College Mail"
+    if view == "thread" and str(body.get("legacy_id", "")).strip():
+        webbrowser.open(f"{base}#inbox/{quote(str(body['legacy_id']).strip())}")
+        return jsonify({"ok": True, "message": f"Opening exact mail in {label}..."})
+    if view == "search" and str(body.get("query", "")).strip():
+        webbrowser.open(f"{base}#search/{quote(str(body['query']).strip())}")
+        return jsonify({"ok": True, "message": f"Opening thread in {label}..."})
+    webbrowser.open(base)
+    return jsonify({"ok": True, "message": f"Opening {label}..."})
+
+
+@app.route("/api/mail/data", methods=["GET"])
+def api_mail_data():
+    return jsonify({"ok": True, "data": _safe_mail_cache()})
+
+
+@app.route("/api/mail/sync", methods=["POST"])
+def api_mail_sync():
+    if not _clean_saved_status().get("mail"):
+        return jsonify({"ok": False, "needs_creds": True, "service": "mail", "message": "Save College Mail credentials first.", "data": _EMPTY_MAIL_CACHE})
+    ok, err = ensure_internet()
+    if not ok:
+        return jsonify({"ok": False, "message": err, "data": _safe_mail_cache()})
+    return jsonify(run_mail_agent_sync(allow_popup=True, trigger_refresh=True))
+
+
+@app.route("/api/mail/body", methods=["POST"])
+def api_mail_body():
+    ok, err = ensure_internet()
+    if not ok:
+        return jsonify({"ok": False, "message": err})
+    body = request.get_json(silent=True) or {}
+    return jsonify(run_mail_agent_fetch_body(body.get("uid", ""), legacy_id=body.get("legacy_id", ""), subject=body.get("subject", "")))
+
+
+@app.route("/api/calendar/events", methods=["GET", "POST"])
+def api_calendar_events():
+    extra = _safe_moodle_cache().get("deadlines", [])
+    if request.method == "GET":
+        return jsonify({"ok": True, "data": _calendar_with_moodle({"deadlines": extra})})
+    body = request.get_json(silent=True) or {}
+    try:
+        out = add_calendar_event(body.get("date", ""), body.get("title", ""), body.get("type", "note"), extra_events=extra)
+    except TypeError:
+        out = add_calendar_event(body.get("date", ""), body.get("title", ""), body.get("type", "note"))
+    return jsonify(out)
+
+
+@app.route("/api/calendar/events/delete", methods=["POST"])
+def api_calendar_delete():
+    body = request.get_json(silent=True) or {}
+    extra = _safe_moodle_cache().get("deadlines", [])
+    try:
+        out = delete_calendar_event(body.get("id", ""), extra_events=extra)
+    except TypeError:
+        out = delete_calendar_event(body.get("id", ""))
+    return jsonify(out)
+
+
+if __name__ == "__main__":
+    server = None
+    try:
+        chosen_port = 0
+        for candidate in (18421, 28421, 0):
+            if candidate == 0:
+                chosen_port = 0
+                break
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                    probe.bind(("127.0.0.1", candidate))
+                    chosen_port = probe.getsockname()[1]
+                    break
+            except OSError:
+                continue
+
+        try:
+            server = make_server("127.0.0.1", chosen_port, app, threaded=True)
+        except (OSError, SystemExit):
+            server = make_server("127.0.0.1", 0, app, threaded=True)
+        port = server.server_port
+
+        os.makedirs(_DATA_DIR, exist_ok=True)
+        with open(_RUNTIME_FILE, "w", encoding="utf-8") as f:
+            json.dump({"port": port, "token": HUB_API_TOKEN}, f)
+
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=wifi_watchdog_worker, daemon=True).start()
+        threading.Thread(target=mail_agent_worker, daemon=True).start()
+
+        cache_dir = os.path.join(_DATA_DIR, "webview")
+        os.makedirs(cache_dir, exist_ok=True)
+
+        start_pos = {"x": -32000, "y": -32000} if BG_MODE else {}
+        win = webview.create_window("Rajagiri Hub", f"http://127.0.0.1:{port}/", width=980, height=780, background_color="#08090c", **start_pos)
+        main_win_ref["win"] = win
+
+        def on_closing():
+            if main_win_ref["quitting"]:
+                return True
+            threading.Thread(target=win.hide, daemon=True).start()
+            return False
+
+        win.events.closing += on_closing
+
+        if BG_MODE:
+            def hide_after_warm():
+                if not main_win_ref["centered"]:
+                    cx, cy = _center_coords()
+                    try:
+                        win.move(cx, cy)
+                    except Exception:
+                        pass
+                    main_win_ref["centered"] = True
+                try:
+                    win.hide()
+                except Exception:
+                    pass
+            win.events.loaded += lambda: threading.Thread(target=hide_after_warm, daemon=True).start()
+
+        webview.start(gui="edgechromium", private_mode=False, storage_path=cache_dir)
+    except Exception:
+        err = traceback.format_exc()
+        print(err)
+        with open(os.path.join(BASE_DIR, "error.log"), "w") as f:
+            f.write(err)
+    finally:
+        if server is not None:
+            server.shutdown()
+        try:
+            if os.path.exists(_RUNTIME_FILE):
+                os.remove(_RUNTIME_FILE)
+        except Exception:
+            pass

@@ -1,0 +1,1809 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Rajagiri Hub</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, sans-serif; }
+    :root {
+      --bg: #08090c; --surface: rgba(255, 255, 255, 0.04); --surface-hover: rgba(255, 255, 255, 0.065);
+      --border: rgba(255, 255, 255, 0.085); --border-strong: rgba(255, 255, 255, 0.16);
+      --text-primary: #f4f4f5; --text-secondary: #a1a1aa; --text-muted: #71717a;
+      --accent: #e4e4e7; --accent-soft: rgba(255, 255, 255, 0.08);
+      --btn-bg: #f4f4f5; --btn-text: #09090b;
+      --glow-1: rgba(148, 163, 184, 0.11); --glow-2: rgba(59, 130, 246, 0.10);
+      --spotlight: rgba(255, 255, 255, 0.07);
+      --status-green: #10b981; --status-amber: #f59e0b; --status-red: #ef4444;
+    }
+    body.theme-slate {
+      --bg: #070d17; --surface: rgba(148, 163, 184, 0.055); --surface-hover: rgba(148, 163, 184, 0.09);
+      --border: rgba(148, 163, 184, 0.14); --border-strong: rgba(148, 163, 184, 0.25);
+      --accent: #93c5fd; --accent-soft: rgba(59, 130, 246, 0.14); --btn-bg: #e2e8f0; --btn-text: #0f172a;
+      --glow-1: rgba(56, 189, 248, 0.12); --glow-2: rgba(37, 99, 235, 0.12); --spotlight: rgba(147, 197, 253, 0.09);
+    }
+    body.theme-emerald {
+      --bg: #060d0b; --surface: rgba(255, 255, 255, 0.042); --surface-hover: rgba(16, 185, 129, 0.075);
+      --border: rgba(52, 211, 153, 0.12); --border-strong: rgba(52, 211, 153, 0.24);
+      --accent: #6ee7b7; --accent-soft: rgba(16, 185, 129, 0.13); --btn-bg: #ecfdf5; --btn-text: #022c22;
+      --glow-1: rgba(16, 185, 129, 0.12); --glow-2: rgba(20, 184, 166, 0.10); --spotlight: rgba(110, 231, 183, 0.08);
+    }
+
+    body {
+      min-height: 100vh; background-color: var(--bg);
+      background-image: radial-gradient(640px 460px at 8% -4%, var(--glow-1), transparent 72%), radial-gradient(600px 460px at 94% 102%, var(--glow-2), transparent 72%);
+      background-attachment: fixed; color: var(--text-primary); padding: 24px 24px 36px; overflow-x: hidden; position: relative;
+      transition: background-color 0.35s ease; -webkit-font-smoothing: antialiased;
+    }
+    body.setup-open, body.loader-open { overflow: hidden; }
+    body.setup-open .container, body.loader-open .container { filter: blur(4px); pointer-events: none; user-select: none; }
+
+    .bg-grid {
+      position: fixed; inset: 0; z-index: 0; pointer-events: none;
+      background-image: linear-gradient(rgba(255, 255, 255, 0.02) 1px, transparent 1px), linear-gradient(90deg, rgba(255, 255, 255, 0.02) 1px, transparent 1px);
+      background-size: 48px 48px; mask-image: radial-gradient(ellipse 80% 70% at 50% 20%, black 40%, transparent 100%); -webkit-mask-image: radial-gradient(ellipse 80% 70% at 50% 20%, black 40%, transparent 100%);
+    }
+    .container { max-width: 920px; margin: 0 auto; position: relative; z-index: 1; transition: filter 0.2s ease; }
+    .glass { background: var(--surface); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); border: 1px solid var(--border); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 10px 28px -12px rgba(0, 0, 0, 0.55); }
+
+    header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px; padding: 14px 18px; border-radius: 16px; margin-bottom: 20px; }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-mark { width: 38px; height: 38px; border-radius: 10px; background: linear-gradient(145deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.03)); border: 1px solid var(--border-strong); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2); display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 16px; color: var(--text-primary); }
+    .brand h1 { font-size: 16.5px; font-weight: 600; letter-spacing: -0.2px; }
+    .greeting-sub { font-size: 11.5px; color: var(--text-secondary); margin-top: 1px; }
+
+    .header-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .clock-pill { padding: 6px 12px; border-radius: 10px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border); text-align: right; line-height: 1.25; font-variant-numeric: tabular-nums; cursor: pointer; transition: all 0.2s ease; color: var(--text-primary); }
+    .clock-pill:hover { background: rgba(255, 255, 255, 0.075); border-color: var(--border-strong); }
+    #clock-time { font-size: 12.5px; font-weight: 600; }
+    #clock-date { font-size: 10px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.4px; }
+
+    .pill-btn { display: inline-flex; align-items: center; gap: 7px; padding: 8px 12px; border-radius: 10px; font-size: 12px; font-weight: 500; background: rgba(255, 255, 255, 0.035); border: 1px solid var(--border); color: var(--text-secondary); cursor: pointer; transition: all 0.2s ease; }
+    .pill-btn:hover { background: rgba(255, 255, 255, 0.075); border-color: var(--border-strong); color: var(--text-primary); }
+    .pill-btn:active { transform: scale(0.97); }
+    .pill-btn.setup-progress-pill { border-color: rgba(245, 158, 11, 0.38); background: rgba(245, 158, 11, 0.1); color: #fcd34d; font-weight: 600; }
+    .pill-btn.setup-progress-pill:hover { background: rgba(245, 158, 11, 0.2); color: #fef3c7; }
+    .status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); transition: all 0.3s ease; }
+    .pill-btn.connected { border-color: rgba(16, 185, 129, 0.3); color: #d1fae5; }
+    .pill-btn.connected .status-dot { background: var(--status-green); box-shadow: 0 0 8px rgba(16, 185, 129, 0.7); }
+    .pill-btn.login_needed { border-color: rgba(245, 158, 11, 0.35); color: #fef3c7; }
+    .pill-btn.login_needed .status-dot { background: var(--status-amber); box-shadow: 0 0 8px rgba(245, 158, 11, 0.7); animation: pulseRing 1.8s infinite; }
+    @keyframes pulseRing { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(0.82); } }
+
+    .launch-all-btn { display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; border-radius: 10px; border: 1px solid rgba(255, 255, 255, 0.2); background: var(--btn-bg); color: var(--btn-text); font-size: 12px; font-weight: 600; cursor: pointer; transition: transform 0.16s ease, box-shadow 0.25s ease, opacity 0.2s ease; }
+    .launch-all-btn:hover { box-shadow: 0 6px 20px rgba(255, 255, 255, 0.14); opacity: 0.94; }
+    .launch-all-btn:active { transform: scale(0.96); }
+
+    .section-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.9px; color: var(--text-muted); margin: 0 0 12px 4px; }
+    .section-label.spaced { margin-top: 22px; }
+
+    .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+    .card { position: relative; border-radius: 16px; padding: 20px; display: flex; flex-direction: column; justify-content: space-between; overflow: hidden; transition: transform 0.22s ease, border-color 0.22s ease, background 0.22s ease, box-shadow 0.22s ease; }
+    .card::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: radial-gradient(240px circle at var(--mx, 50%) var(--my, 50%), var(--spotlight), transparent 70%); opacity: 0; transition: opacity 0.3s ease; pointer-events: none; }
+    .card:hover::after { opacity: 1; }
+    .card:hover { transform: translateY(-3px); background: var(--surface-hover); border-color: var(--border-strong); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 18px 36px -14px rgba(0, 0, 0, 0.65); }
+
+    .card-top { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px; position: relative; z-index: 1; }
+    .title-wrap { display: flex; align-items: center; gap: 12px; }
+    .icon-box { width: 38px; height: 38px; border-radius: 10px; background: var(--accent-soft); border: 1px solid var(--border); color: var(--accent); display: flex; align-items: center; justify-content: center; flex-shrink: 0; transition: transform 0.2s ease, border-color 0.2s ease; }
+    .card:hover .icon-box { transform: scale(1.04); border-color: var(--border-strong); }
+    .card-title h2 { font-size: 15px; font-weight: 600; color: var(--text-primary); }
+    .card-domain { font-size: 11px; color: var(--text-muted); margin-top: 2px; font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; }
+    .badge { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 500; padding: 4px 9px; border-radius: 999px; background: rgba(255, 255, 255, 0.04); border: 1px solid var(--border); color: var(--text-secondary); white-space: nowrap; }
+    .badge-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--text-muted); }
+
+    .telemetry-strip { position: relative; z-index: 1; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 8px 10px; margin-bottom: 10px; border-radius: 10px; background: rgba(0, 0, 0, 0.26); border: 1px solid var(--border); font-size: 11.5px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+    .tele-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 6px; background: rgba(255, 255, 255, 0.045); color: var(--text-primary); font-weight: 500; }
+    .tele-chip span.muted { color: var(--text-muted); font-weight: 400; }
+    .tele-actions { margin-left: auto; display: flex; align-items: center; gap: 5px; }
+
+    .mini-btn { padding: 3px 8px; border-radius: 6px; border: 1px solid var(--border-strong); background: rgba(255, 255, 255, 0.06); color: var(--text-primary); font-size: 11px; font-weight: 600; cursor: pointer; transition: all 0.2s ease; }
+    .mini-btn:hover { background: var(--btn-bg); color: var(--btn-text); }
+    .mini-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .mini-btn.accent-btn { border-color: rgba(16, 185, 129, 0.4); background: rgba(16, 185, 129, 0.12); color: #6ee7b7; }
+    .mini-btn.accent-btn:hover { background: #10b981; color: #022c22; }
+    .mini-btn.ghost-btn { padding: 8px 13px; border-radius: 9px; font-size: 12px; background: rgba(255, 255, 255, 0.04); color: var(--text-secondary); }
+    .mini-btn.ghost-btn:hover { background: rgba(255, 255, 255, 0.11); color: var(--text-primary); }
+    .mini-btn.danger-btn { border-color: rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.1); color: #fca5a5; padding: 8px 13px; border-radius: 9px; font-size: 12px; }
+    .mini-btn.danger-btn:hover { background: rgba(239, 68, 68, 0.26); color: #fecaca; border-color: rgba(239, 68, 68, 0.6); }
+
+    .wifi-controls { position: relative; z-index: 1; display: flex; flex-direction: column; gap: 9px; margin-bottom: 12px; }
+    .selector-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+    .selector-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .profile-select { padding: 5px 8px; border-radius: 8px; border: 1px solid var(--border); background: rgba(0, 0, 0, 0.38); color: var(--text-primary); font-size: 11.5px; font-weight: 500; outline: none; cursor: pointer; }
+    .profile-select option { background: #111318; color: #f4f4f5; }
+    .toggle-group { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .mini-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-secondary); cursor: pointer; user-select: none; }
+    .mini-toggle input { display: none; }
+    .toggle-track { width: 26px; height: 14px; border-radius: 999px; background: rgba(255, 255, 255, 0.12); border: 1px solid var(--border); position: relative; transition: background 0.2s ease, border-color 0.2s ease; }
+    .toggle-track::after { content: ""; position: absolute; top: 1px; left: 1px; width: 10px; height: 10px; border-radius: 50%; background: var(--text-secondary); transition: transform 0.2s ease, background 0.2s ease; }
+    .mini-toggle input:checked + .toggle-track { background: rgba(16, 185, 129, 0.3); border-color: rgba(16, 185, 129, 0.6); }
+    .mini-toggle input:checked + .toggle-track::after { transform: translateX(12px); background: #34d399; }
+    .switch-note { position: relative; z-index: 1; font-size: 11px; color: var(--text-muted); margin-bottom: 12px; min-height: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .btn-row { display: flex; gap: 8px; position: relative; z-index: 1; }
+    button.action-btn { position: relative; z-index: 1; overflow: hidden; flex: 0 0 auto; width: 100%; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--border-strong); background: rgba(255, 255, 255, 0.06); color: var(--text-primary); font-size: 13px; font-weight: 600; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px; transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease, transform 0.15s ease; }
+    .btn-row button.action-btn { flex: 1; }
+    button.action-btn.is-disconnect { border-color: rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.1); color: #fca5a5; }
+    button.action-btn:disabled { opacity: 0.6; cursor: wait; }
+    button.action-btn:hover { background: var(--btn-bg); color: var(--btn-text); border-color: transparent; }
+    button.action-btn.is-disconnect:hover { background: rgba(239, 68, 68, 0.22); color: #fecaca; border-color: rgba(239, 68, 68, 0.55); }
+    button.action-btn:active { transform: scale(0.98); }
+    button.action-btn svg { transition: transform 0.2s ease; }
+    button.action-btn:hover svg { transform: translateX(3px); }
+
+    button.glass-btn { padding: 10px 13px; border-radius: 10px; border: 1px solid var(--border-strong); background: rgba(255, 255, 255, 0.04); color: var(--text-primary); font-size: 12.5px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: background 0.2s ease, border-color 0.2s ease, transform 0.15s ease; }
+    button.glass-btn:hover { background: rgba(255, 255, 255, 0.11); }
+    button.glass-btn:active { transform: scale(0.97); }
+    button.glass-btn:disabled { opacity: 0.55; cursor: wait; }
+
+    .mail-digest-box { position: relative; z-index: 1; margin-top: 10px; padding: 8px; border-radius: 10px; background: rgba(0, 0, 0, 0.28); border: 1px solid var(--border); max-height: 168px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+    .mail-item { padding: 7px 9px; border-radius: 8px; background: rgba(255, 255, 255, 0.035); border: 1px solid rgba(255, 255, 255, 0.06); cursor: pointer; transition: background 0.2s ease, border-color 0.2s ease; }
+    .mail-item:hover { background: rgba(255, 255, 255, 0.08); border-color: var(--border-strong); }
+    .mail-item.is-unread { border-left: 2.5px solid #f59e0b; }
+    .mail-item-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 3px; }
+    .mail-tag { font-size: 9.5px; font-weight: 700; text-transform: uppercase; padding: 1px 6px; border-radius: 999px; background: rgba(16, 185, 129, 0.14); color: #6ee7b7; flex-shrink: 0; }
+    .mail-tag.exam, .mail-tag.deadline { background: rgba(245, 158, 11, 0.16); color: #fcd34d; }
+    .mail-tag.placement, .mail-tag.academic { background: rgba(59, 130, 246, 0.18); color: #93c5fd; }
+    .mail-tag.fee, .mail-tag.submission { background: rgba(239, 68, 68, 0.18); color: #fca5a5; }
+    .mail-subj { font-size: 11.5px; font-weight: 600; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .mail-sum { font-size: 11px; color: var(--text-secondary); line-height: 1.38; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .mail-empty { font-size: 11px; color: var(--text-muted); padding: 6px 4px; line-height: 1.45; }
+    .connect-cta-box { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 6px; }
+    .connect-cta-text { font-size: 11px; color: var(--text-muted); line-height: 1.4; }
+
+    .mail-day-bar { position: relative; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 9px; }
+    .mail-day-pills { display: flex; gap: 5px; }
+    .mail-day-pill { padding: 3px 9px; border-radius: 7px; border: 1px solid var(--border); background: rgba(255, 255, 255, 0.03); color: var(--text-muted); font-size: 10.5px; font-weight: 600; cursor: pointer; transition: all 0.16s ease; }
+    .mail-day-pill:hover { color: var(--text-primary); border-color: var(--border-strong); }
+    .mail-day-pill.active { background: var(--btn-bg); color: var(--btn-text); border-color: transparent; }
+    .mail-sync-stamp { font-size: 10px; color: var(--text-muted); font-family: ui-monospace, Consolas, monospace; }
+
+    .mail-summary-banner { padding: 10px 12px; border-radius: 10px; background: rgba(16, 185, 129, 0.09); border: 1px solid rgba(16, 185, 129, 0.25); font-size: 12px; color: #d1fae5; line-height: 1.45; }
+    .mail-action-strip { display: flex; flex-wrap: wrap; gap: 6px; }
+    .mail-body-box { flex: 1; overflow-y: auto; padding: 14px; border-radius: 12px; background: rgba(0, 0, 0, 0.38); border: 1px solid var(--border); font-size: 12.5px; color: var(--text-primary); line-height: 1.62; white-space: pre-wrap; word-break: break-word; }
+    .mail-attach-list { display: flex; flex-wrap: wrap; gap: 6px; }
+
+    .cal-nav { display: flex; align-items: center; gap: 5px; }
+    .cal-weekdays { position: relative; z-index: 1; display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; margin-bottom: 6px; text-align: center; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.4px; color: var(--text-muted); }
+    .cal-grid { position: relative; z-index: 1; display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; }
+    .cal-day { position: relative; height: 38px; border-radius: 9px; border: 1px solid transparent; background: rgba(255, 255, 255, 0.022); color: var(--text-primary); font-size: 12.5px; font-weight: 500; font-variant-numeric: tabular-nums; cursor: pointer; display: flex; align-items: center; justify-content: center; transition: all 0.18s ease; }
+    .cal-day:hover { background: rgba(255, 255, 255, 0.08); border-color: var(--border-strong); }
+    .cal-day.other-month { opacity: 0.28; }
+    .cal-day.today { border-color: rgba(16, 185, 129, 0.55); background: rgba(16, 185, 129, 0.12); color: #6ee7b7; font-weight: 700; }
+    .cal-day.has-submission { border-color: rgba(239, 68, 68, 0.5); background: rgba(239, 68, 68, 0.1); color: #fecaca; font-weight: 600; }
+    .cal-dots { position: absolute; bottom: 4px; left: 50%; transform: translateX(-50%); display: flex; gap: 3px; }
+    .cal-dot { width: 4px; height: 4px; border-radius: 50%; }
+    .cal-dot.submission { background: #ef4444; box-shadow: 0 0 6px rgba(239, 68, 68, 0.8); }
+    .cal-dot.exam { background: #f59e0b; } .cal-dot.holiday { background: #10b981; } .cal-dot.milestone { background: #60a5fa; } .cal-dot.note { background: #c084fc; }
+    .cal-upcoming-wrap { position: relative; z-index: 1; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+    .cal-panel-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 7px; flex-wrap: wrap; gap: 8px; }
+    .cal-panel-title { font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.6px; color: var(--text-muted); }
+    .cal-legend { display: flex; align-items: center; gap: 10px; font-size: 10px; color: var(--text-muted); }
+    .cal-legend span { display: inline-flex; align-items: center; gap: 4px; }
+
+    .modal-backdrop { position: fixed; inset: 0; z-index: 260; background: rgba(4, 6, 10, 0.78); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); display: none; align-items: center; justify-content: center; padding: 20px; }
+    .modal-backdrop.open { display: flex; }
+    .course-modal { width: 100%; max-width: 820px; max-height: 86vh; border-radius: 18px; padding: 20px; background: rgba(14, 16, 22, 0.96); border: 1px solid var(--border-strong); box-shadow: 0 28px 64px rgba(0, 0, 0, 0.75); display: flex; flex-direction: column; gap: 12px; overflow: hidden; }
+    .modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    .modal-head h3 { font-size: 16px; font-weight: 600; color: var(--text-primary); }
+    .modal-sub { font-size: 11px; color: var(--text-muted); margin-top: 2px; font-family: ui-monospace, Consolas, monospace; }
+    .modal-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex-shrink: 0; }
+
+    #confirm-wipe-modal { z-index: 295; }
+    #auth-error-modal { z-index: 310; }
+    .confirm-card { width: 100%; max-width: 440px; border-radius: 18px; padding: 22px 24px; background: rgba(14, 16, 22, 0.97); border: 1px solid var(--border-strong); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 28px 64px rgba(0, 0, 0, 0.8); display: flex; flex-direction: column; gap: 14px; }
+    .confirm-head { display: flex; align-items: center; gap: 12px; }
+    .confirm-icon { width: 38px; height: 38px; border-radius: 10px; flex-shrink: 0; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.32); color: #fca5a5; display: flex; align-items: center; justify-content: center; }
+    .confirm-card h3 { font-size: 15.5px; font-weight: 600; color: var(--text-primary); }
+    .confirm-card p { font-size: 12.5px; color: var(--text-secondary); line-height: 1.5; }
+    .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; }
+    .auth-err-list { display: flex; flex-direction: column; gap: 8px; }
+    .auth-err-row { padding: 10px 12px; border-radius: 10px; background: rgba(239, 68, 68, 0.09); border: 1px solid rgba(239, 68, 68, 0.28); font-size: 12.5px; color: #fecaca; line-height: 1.4; }
+    .auth-err-row b { color: #fff; }
+
+    #welcome-loader { z-index: 300; background: rgba(6, 8, 12, 0.88); }
+    .loader-card { width: 100%; max-width: 480px; border-radius: 22px; padding: 30px 28px; background: rgba(14, 16, 22, 0.96); border: 1px solid var(--border-strong); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 32px 72px rgba(0, 0, 0, 0.85); display: flex; flex-direction: column; align-items: center; text-align: center; gap: 16px; }
+    .loader-ring { width: 56px; height: 56px; border-radius: 50%; position: relative; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 20px; color: var(--text-primary); background: rgba(255, 255, 255, 0.04); }
+    .loader-ring::before { content: ""; position: absolute; inset: -3px; border-radius: 50%; border: 2.5px solid rgba(255, 255, 255, 0.08); border-top-color: #10b981; animation: spinLoader 0.85s linear infinite; }
+    @keyframes spinLoader { to { transform: rotate(360deg); } }
+    .loader-title { font-size: 19px; font-weight: 600; letter-spacing: -0.25px; color: var(--text-primary); }
+    .loader-sub { font-size: 12.5px; color: var(--text-secondary); margin-top: -8px; }
+    .loader-steps { width: 100%; display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 4px; }
+    .loader-step { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 11px; border-radius: 10px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border); font-size: 11.5px; color: var(--text-secondary); }
+    .loader-step b { color: var(--text-primary); font-weight: 600; }
+    .loader-pill { font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 999px; background: rgba(255, 255, 255, 0.06); color: var(--text-muted); }
+    .loader-pill.syncing { background: rgba(59, 130, 246, 0.16); color: #93c5fd; }
+    .loader-pill.done { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; }
+    .loader-pill.error, .loader-pill.auth_error { background: rgba(239, 68, 68, 0.18); color: #fca5a5; }
+    .loader-pill.needs_login, .loader-pill.offline { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
+
+    #setup-overlay { z-index: 280; background: rgba(6, 8, 12, 0.84); }
+    .setup-card { width: 100%; max-width: 720px; max-height: 90vh; overflow-y: auto; border-radius: 20px; padding: 24px 26px; background: rgba(14, 16, 22, 0.94); border: 1px solid var(--border-strong); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 32px 72px rgba(0, 0, 0, 0.8); display: flex; flex-direction: column; gap: 15px; }
+    .setup-head { display: flex; align-items: center; gap: 13px; }
+    .setup-head h2 { font-size: 18px; font-weight: 600; letter-spacing: -0.2px; }
+    .setup-head p { font-size: 12px; color: var(--text-secondary); margin-top: 2px; }
+    .profile-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border-radius: 12px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border); }
+    .profile-bar label { font-size: 11.5px; font-weight: 600; color: var(--text-secondary); white-space: nowrap; }
+    .profile-bar input { flex: 1; min-width: 180px; }
+    .setup-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
+    .setup-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 14px; border-top: 1px solid var(--border); }
+    .setup-hint { font-size: 11.5px; color: var(--text-muted); }
+    .setup-btns { display: flex; align-items: center; gap: 8px; }
+    .req-pill { font-size: 9.5px; font-weight: 700; text-transform: uppercase; padding: 2px 6px; border-radius: 999px; background: rgba(245, 158, 11, 0.14); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.3); }
+    .opt-pill { font-size: 9.5px; font-weight: 600; text-transform: uppercase; padding: 2px 6px; border-radius: 999px; background: rgba(255, 255, 255, 0.05); color: var(--text-muted); }
+
+    .mod-tabs { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+    .mod-tab { padding: 6px 11px; border-radius: 8px; border: 1px solid var(--border); background: rgba(255, 255, 255, 0.035); color: var(--text-secondary); font-size: 11.5px; font-weight: 600; cursor: pointer; transition: all 0.18s ease; }
+    .mod-tab:hover { background: rgba(255, 255, 255, 0.08); color: var(--text-primary); }
+    .mod-tab.active { background: var(--btn-bg); color: var(--btn-text); border-color: transparent; }
+    .mod-tab.video-tab { border-color: rgba(239, 68, 68, 0.35); color: #fca5a5; }
+    .mod-tab.video-tab.active { background: #ef4444; color: #fff; }
+    .video-stage { display: none; flex-direction: column; gap: 8px; padding: 10px; border-radius: 12px; background: rgba(0, 0, 0, 0.55); border: 1px solid var(--border-strong); }
+    .video-stage.open { display: flex; }
+    .video-stage-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 600; }
+    .video-frame-wrap { width: 100%; aspect-ratio: 16 / 9; border-radius: 9px; overflow: hidden; background: #000; }
+    .video-frame-wrap iframe, .video-frame-wrap video { width: 100%; height: 100%; border: none; display: block; background: #000; }
+    .mod-files { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 7px; padding-right: 2px; }
+    .note-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 11px; border-radius: 10px; background: rgba(255, 255, 255, 0.032); border: 1px solid rgba(255, 255, 255, 0.065); }
+    .note-row:hover { background: rgba(255, 255, 255, 0.065); border-color: var(--border-strong); }
+    .note-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .note-name { font-size: 12.5px; font-weight: 500; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .note-btns { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
+    details { margin-top: 20px; border-radius: 16px; padding: 16px 20px; }
+    summary { cursor: pointer; list-style: none; display: flex; align-items: center; justify-content: space-between; font-size: 13.5px; font-weight: 600; color: var(--text-primary); user-select: none; }
+    summary::-webkit-details-marker { display: none; }
+    .summary-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .chevron { color: var(--text-muted); transition: transform 0.25s ease; }
+    details[open] .chevron { transform: rotate(180deg); }
+
+    .vault-name-wrap { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
+    .cred-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; margin-top: 14px; }
+    .cred-header { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 8px; }
+    .cred-header-right { display: flex; align-items: center; gap: 5px; }
+    .cred-box h4 { font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.6px; color: var(--text-secondary); }
+    .saved-tag { display: none; align-items: center; gap: 4px; font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.28); color: #6ee7b7; }
+    .saved-tag.visible { display: inline-flex; }
+
+    .input-wrap { position: relative; margin-bottom: 8px; }
+    .input-wrap.has-eye input { padding-right: 38px; }
+    input[type="text"], input[type="password"], input[type="number"], input:not([type]) {
+      width: 100%; padding: 9px 12px; border-radius: 9px; border: 1px solid var(--border);
+      background: rgba(0, 0, 0, 0.35); color: var(--text-primary); font-size: 12.5px; outline: none;
+      transition: border-color 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
+    }
+    input::placeholder { color: var(--text-muted); }
+    input:focus { border-color: var(--border-strong); background: rgba(0, 0, 0, 0.5); box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.05); }
+    input.input-error { border-color: rgba(239, 68, 68, 0.8) !important; box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.16) !important; }
+    /* Keep dark glass styling on browser autofill and hide Edge's dark native password eye */
+    input::-ms-reveal, input::-ms-clear { display: none; }
+    input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:focus {
+      -webkit-text-fill-color: var(--text-primary);
+      -webkit-box-shadow: 0 0 0 1000px #0d1016 inset;
+      transition: background-color 5000s ease-in-out 0s;
+    }
+    .eye-btn {
+      position: absolute; right: 7px; top: 50%; transform: translateY(-50%);
+      background: transparent; border: none; color: var(--text-muted);
+      cursor: pointer; padding: 5px; display: flex; align-items: center; justify-content: center;
+      border-radius: 6px; transition: color 0.18s ease, background 0.18s ease;
+    }
+    .eye-btn:hover { color: var(--text-primary); background: rgba(255, 255, 255, 0.08); }
+
+    .vault-footer { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+    .vault-actions { display: flex; align-items: center; gap: 8px; }
+    .save-btn { padding: 9px 18px; border-radius: 9px; border: none; background: var(--btn-bg); color: var(--btn-text); font-weight: 600; font-size: 12.5px; cursor: pointer; }
+    .save-btn:hover { opacity: 0.9; }
+    .save-btn:disabled { opacity: 0.6; cursor: wait; }
+    .save-btn:active { transform: scale(0.97); }
+
+    #toast { position: fixed; bottom: 22px; right: 24px; z-index: 330; display: flex; align-items: center; gap: 9px; padding: 11px 16px; border-radius: 12px; font-size: 12.5px; font-weight: 500; color: var(--text-primary); background: rgba(15, 17, 23, 0.94); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border: 1px solid var(--border-strong); box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55); opacity: 0; transform: translateY(14px) scale(0.97); pointer-events: none; transition: all 0.25s ease; }
+    #toast.show { opacity: 1; transform: translateY(0) scale(1); }
+    .toast-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--status-green); }
+
+    @media (max-width: 720px) { .grid, .cred-grid, .setup-grid, .loader-steps { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body class="{{ 'setup-open' if needs_setup else '' }}">
+
+  <div class="bg-grid"></div>
+  <div id="toast"><span class="toast-dot" id="toast-dot"></span><span id="toast-msg"></span></div>
+
+  <!-- Fast Welcome Loading Screen -->
+  <div class="modal-backdrop" id="welcome-loader">
+    <div class="loader-card">
+      <div class="loader-ring">R</div>
+      <div class="loader-title" id="loader-title">Welcome to Rajagiri Hub</div>
+      <div class="loader-sub" id="loader-sub">Connecting campus Wi-Fi and syncing your accounts...</div>
+      <div class="loader-steps">
+        <div class="loader-step"><b>Rajagiri Wi-Fi</b><span class="loader-pill" id="ls-wifi">Waiting</span></div>
+        <div class="loader-step"><b>Fedena ERP</b><span class="loader-pill" id="ls-fedena">Waiting</span></div>
+        <div class="loader-step"><b>Moodle LMS</b><span class="loader-pill" id="ls-moodle">Waiting</span></div>
+        <div class="loader-step"><b>College Mail</b><span class="loader-pill" id="ls-mail">Waiting</span></div>
+      </div>
+      <button type="button" class="mini-btn ghost-btn" onclick="closeWelcomeLoader()">Continue in Background</button>
+    </div>
+  </div>
+
+  <!-- Wrong Username / Password Popup Modal -->
+  <div class="modal-backdrop" id="auth-error-modal" onclick="if(event.target===this) closeAuthErrorModal()">
+    <div class="confirm-card">
+      <div class="confirm-head">
+        <div class="confirm-icon">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+        </div>
+        <h3>Invalid Login Credentials</h3>
+      </div>
+      <p>The username or password was rejected by the campus server. Update the highlighted account(s) in Credentials Vault:</p>
+      <div class="auth-err-list" id="auth-err-list"></div>
+      <div class="confirm-actions">
+        <button type="button" class="mini-btn ghost-btn" onclick="closeAuthErrorModal()">Dismiss</button>
+        <button type="button" class="save-btn" onclick="fixAuthErrorsInVault()">Fix in Vault</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Clean In-App Clear Vault Confirmation Modal -->
+  <div class="modal-backdrop" id="confirm-wipe-modal" onclick="if(event.target===this) closeWipeModal()">
+    <div class="confirm-card">
+      <div class="confirm-head">
+        <div class="confirm-icon">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
+        </div>
+        <h3>Clear Credentials Vault?</h3>
+      </div>
+      <p>This will erase your saved Wi-Fi, Fedena, Moodle, and College Mail credentials and cached data from this device.</p>
+      <div class="confirm-actions">
+        <button type="button" class="mini-btn ghost-btn" onclick="closeWipeModal()">Cancel</button>
+        <button type="button" class="mini-btn danger-btn" id="confirm-wipe-btn" onclick="confirmWipeVault()">Clear Vault</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Full-Screen Glass Setup Wizard (Wi-Fi Core Required, Eye Buttons, No Test/Course/Sem) -->
+  <div class="modal-backdrop {{ 'open' if needs_setup else '' }}" id="setup-overlay">
+    <div class="setup-card">
+      <div class="setup-head">
+        <div class="brand-mark">R</div>
+        <div>
+          <h2>Welcome to Rajagiri Hub</h2>
+          <p>Connect <b>Rajagiri Wi-Fi</b> first (required). Add Fedena, Moodle, or College Mail now—or anytime later.</p>
+        </div>
+      </div>
+
+      <div class="profile-bar">
+        <label for="su_full_name">Full Name *</label>
+        <input id="su_full_name" placeholder="Enter your full name" value="{{ student_name }}" autocomplete="off">
+      </div>
+
+      <div class="setup-grid">
+        <div class="cred-box">
+          <div class="cred-header">
+            <h4>Rajagiri Wi-Fi</h4>
+            <div class="cred-header-right">
+              <span class="req-pill">Required</span>
+              <span class="saved-tag {{ 'visible' if saved.get('wifi') else '' }}" id="su_saved_wifi">Saved</span>
+            </div>
+          </div>
+          <div class="input-wrap"><input id="su_wifi_user" placeholder="Wi-Fi Username" value="{{ users.get('wifi', '') }}" autocomplete="off"></div>
+          <div class="input-wrap has-eye">
+            <input id="su_wifi_pass" type="password" placeholder="{{ '•••••••• (Leave blank to keep)' if saved.get('wifi') else 'Wi-Fi Password' }}" autocomplete="new-password">
+            <button type="button" class="eye-btn" onclick="togglePass('su_wifi_pass', this)" title="Show / hide password">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="cred-box">
+          <div class="cred-header">
+            <h4>Fedena ERP</h4>
+            <div class="cred-header-right">
+              <span class="opt-pill">Optional</span>
+              <span class="saved-tag {{ 'visible' if saved.get('fedena') else '' }}" id="su_saved_fedena">Saved</span>
+            </div>
+          </div>
+          <div class="input-wrap"><input id="su_fedena_user" placeholder="Fedena Username" value="{{ users.get('fedena', '') }}" autocomplete="off"></div>
+          <div class="input-wrap has-eye">
+            <input id="su_fedena_pass" type="password" placeholder="{{ '•••••••• (Leave blank to keep)' if saved.get('fedena') else 'Fedena Password' }}" autocomplete="new-password">
+            <button type="button" class="eye-btn" onclick="togglePass('su_fedena_pass', this)" title="Show / hide password">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="cred-box">
+          <div class="cred-header">
+            <h4>Moodle LMS</h4>
+            <div class="cred-header-right">
+              <span class="opt-pill">Optional</span>
+              <span class="saved-tag {{ 'visible' if saved.get('lms') else '' }}" id="su_saved_lms">Saved</span>
+            </div>
+          </div>
+          <div class="input-wrap"><input id="su_lms_user" placeholder="LMS Username" value="{{ users.get('lms', '') }}" autocomplete="off"></div>
+          <div class="input-wrap has-eye">
+            <input id="su_lms_pass" type="password" placeholder="{{ '•••••••• (Leave blank to keep)' if saved.get('lms') else 'LMS Password' }}" autocomplete="new-password">
+            <button type="button" class="eye-btn" onclick="togglePass('su_lms_pass', this)" title="Show / hide password">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="cred-box">
+          <div class="cred-header">
+            <h4>College Mail</h4>
+            <div class="cred-header-right">
+              <span class="opt-pill">Optional</span>
+              <span class="saved-tag {{ 'visible' if saved.get('mail') else '' }}" id="su_saved_mail">Saved</span>
+            </div>
+          </div>
+          <div class="input-wrap"><input id="su_mail_user" placeholder="username@rajagiri.edu" value="{{ users.get('mail', '') }}" autocomplete="off"></div>
+          <div class="input-wrap has-eye">
+            <input id="su_mail_pass" type="password" placeholder="{{ '•••••••• (Leave blank to keep)' if saved.get('mail') else 'College Mail Password' }}" autocomplete="new-password">
+            <button type="button" class="eye-btn" onclick="togglePass('su_mail_pass', this)" title="Show / hide password">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="setup-footer">
+        <span class="setup-hint">Only filled accounts are saved and synced. Wi-Fi is required to sync campus portals.</span>
+        <div class="setup-btns">
+          <button type="button" class="mini-btn ghost-btn" id="setup-close-btn" style="display:none;" onclick="closeSetupOverlay()">Close</button>
+          <button type="button" class="save-btn" id="setup-submit-btn" onclick="completeSetup()">Save &amp; Sync</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="container">
+    <header class="glass">
+      <div class="brand">
+        <div class="brand-mark">R</div>
+        <div>
+          <h1>Rajagiri Hub</h1>
+          <div class="greeting-sub" id="greeting-text">{{ ('Welcome to Rajagiri Hub, ' ~ student_name) if student_name else 'Welcome to Rajagiri Hub' }}</div>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <button type="button" class="pill-btn setup-progress-pill" id="setup-progress-pill" style="display:none;" onclick="openSetupOverlay()" title="Finish connecting remaining campus accounts">
+          <span id="setup-progress-text">Setup 0/4</span>
+        </button>
+
+        <button type="button" class="clock-pill" onclick="jumpToCalendar()" title="Jump to Calendar">
+          <div id="clock-time">--:--</div>
+          <div id="clock-date">---</div>
+        </button>
+
+        <button class="pill-btn" id="wifi-status-pill" onclick="handleWifiPillClick()" title="Click to refresh campus Wi-Fi status">
+          <span class="status-dot"></span>
+          <span id="wifi-status-text">Not Set Up</span>
+        </button>
+
+        <button class="pill-btn" id="theme-btn" onclick="cycleTheme()" title="Switch Glass Theme">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
+          <span id="theme-label">Obsidian</span>
+        </button>
+
+        <button class="launch-all-btn" onclick="launchAll()">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+          Launch All
+        </button>
+      </div>
+    </header>
+
+    <div class="section-label">Campus Services</div>
+
+    <div class="grid">
+      <!-- 1. Campus Wi-Fi Gateway Card -->
+      <div class="card glass">
+        <div>
+          <div class="card-top">
+            <div class="title-wrap">
+              <div class="icon-box">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+              </div>
+              <div class="card-title">
+                <h2>Rajagiri Wi-Fi</h2>
+                <div class="card-domain" id="wifi-portal-domain">172.16.0.20:8090</div>
+              </div>
+            </div>
+            <span class="badge"><span class="badge-dot" id="wifi-card-dot"></span><span id="wifi-card-badge">Not Set Up</span></span>
+          </div>
+
+          <div class="telemetry-strip">
+            <span class="tele-chip" id="tele-net">--</span>
+            <span class="tele-chip"><span id="tele-ping">-- ms</span></span>
+            <span class="tele-chip"><span class="muted">Up</span> <span id="tele-uptime">Idle</span></span>
+            <div class="tele-actions">
+              <button type="button" class="mini-btn" id="speed-btn" onclick="runSpeedTest()" title="Run quick download speed check">Speed</button>
+              <button type="button" class="mini-btn accent-btn" id="smart-btn" onclick="smartSwitch()" title="Compare Rajagiri vs Rajagiri 2 speed">Best Net</button>
+            </div>
+          </div>
+
+          <div class="wifi-controls">
+            <div class="selector-row">
+              <div class="selector-left">
+                <select class="profile-select" id="wifi-network-select" onchange="updateWifiSetting('campus_ssid', this.value)" title="Preferred Campus Network">
+                  <option value="Auto" {{ 'selected' if settings.campus_ssid == 'Auto' else '' }}>Auto (Best)</option>
+                  <option value="Rajagiri" {{ 'selected' if settings.campus_ssid == 'Rajagiri' else '' }}>Rajagiri</option>
+                  <option value="Rajagiri 2" {{ 'selected' if settings.campus_ssid in ('Rajagiri 2', 'Rajagiri2') else '' }}>Rajagiri 2</option>
+                </select>
+              </div>
+              <select class="profile-select" id="min-speed-select" onchange="updateWifiSetting('min_speed_mbps', this.value)" title="Auto-Switch threshold">
+                <option value="2.0" {{ 'selected' if settings.min_speed_mbps == 2.0 else '' }}>Min 2 Mbps</option>
+                <option value="3.0" {{ 'selected' if settings.min_speed_mbps == 3.0 else '' }}>Min 3 Mbps</option>
+                <option value="5.0" {{ 'selected' if settings.min_speed_mbps == 5.0 else '' }}>Min 5 Mbps</option>
+                <option value="10.0" {{ 'selected' if settings.min_speed_mbps == 10.0 else '' }}>Min 10 Mbps</option>
+              </select>
+            </div>
+            <div class="toggle-group">
+              <label class="mini-toggle"><input type="checkbox" id="toggle-keepalive" {{ 'checked' if settings.keep_alive else '' }} onchange="updateWifiSetting('keep_alive', this.checked)"><span class="toggle-track"></span>Keep-Alive</label>
+              <label class="mini-toggle"><input type="checkbox" id="toggle-autoconnect" {{ 'checked' if settings.auto_connect else '' }} onchange="updateWifiSetting('auto_connect', this.checked)"><span class="toggle-track"></span>Auto-Start</label>
+              <label class="mini-toggle"><input type="checkbox" id="toggle-autoswitch" {{ 'checked' if settings.auto_switch else '' }} onchange="updateWifiSetting('auto_switch', this.checked)"><span class="toggle-track"></span>Auto-Switch</label>
+            </div>
+          </div>
+
+          <div class="switch-note" id="switch-note">Enter Wi-Fi credentials to connect.</div>
+        </div>
+
+        <button class="action-btn" id="wifi-main-btn" onclick="handleWifiMainAction()">
+          <span id="wifi-main-btn-text">Set Up Wi-Fi</span>
+          <svg id="wifi-main-btn-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+        </button>
+      </div>
+
+      <!-- 2. Fedena ERP -->
+      <div class="card glass">
+        <div>
+          <div class="card-top">
+            <div class="title-wrap">
+              <div class="icon-box">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/></svg>
+              </div>
+              <div class="card-title">
+                <h2>Fedena ERP</h2>
+                <div class="card-domain" id="fedena-sub-meta">fedena.rajagiri.edu</div>
+              </div>
+            </div>
+            <span class="badge"><span class="badge-dot" id="fedena-card-dot"></span><span id="fedena-card-badge">Not Set Up</span></span>
+          </div>
+          <div class="btn-row">
+            <button class="action-btn" onclick="openFedena()">Open Portal <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg></button>
+            <button class="glass-btn" id="fedena-sync-btn" onclick="syncFedena()">Sync</button>
+          </div>
+          <div class="mail-digest-box" id="fedena-digest-box"></div>
+        </div>
+      </div>
+
+      <!-- 3. Moodle LMS -->
+      <div class="card glass">
+        <div>
+          <div class="card-top">
+            <div class="title-wrap">
+              <div class="icon-box">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+              </div>
+              <div class="card-title">
+                <h2>Moodle LMS</h2>
+                <div class="card-domain" id="moodle-sub-meta">lms.rajagiri.edu</div>
+              </div>
+            </div>
+            <span class="badge"><span class="badge-dot" id="moodle-card-dot"></span><span id="moodle-card-badge">Not Set Up</span></span>
+          </div>
+          <div class="btn-row">
+            <button class="action-btn" onclick="openLms()">Open Moodle <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg></button>
+            <button class="glass-btn" id="moodle-sync-btn" onclick="syncMoodle()">Sync</button>
+          </div>
+          <div class="mail-digest-box" id="moodle-digest-box"></div>
+        </div>
+      </div>
+
+      <!-- 4. College Mail -->
+      <div class="card glass">
+        <div>
+          <div class="card-top">
+            <div class="title-wrap">
+              <div class="icon-box">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+              </div>
+              <div class="card-title">
+                <h2>College Mail</h2>
+                <div class="card-domain" id="mail-card-email">{{ mail_email or 'username@rajagiri.edu' }}</div>
+              </div>
+            </div>
+            <span class="badge"><span class="badge-dot" id="mail-card-dot"></span><span id="mail-card-badge">Not Set Up</span></span>
+          </div>
+          <div class="btn-row">
+            <button class="action-btn" onclick="openMail('inbox')">Open Inbox <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg></button>
+            <button class="glass-btn" id="mail-sync-btn" onclick="syncMailSummary()">Sync</button>
+          </div>
+          <div class="mail-day-bar">
+            <div class="mail-day-pills">
+              <button type="button" class="mail-day-pill active" id="mail-tab-today" onclick="setMailDay('today')">Today (0)</button>
+              <button type="button" class="mail-day-pill" id="mail-tab-yesterday" onclick="setMailDay('yesterday')">Yesterday (0)</button>
+            </div>
+            <span class="mail-sync-stamp" id="mail-sync-stamp">Mail Agent</span>
+          </div>
+          <div class="mail-digest-box" id="mail-digest-box"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Academic Calendar Section (Current Semester Only) -->
+    <div class="section-label spaced" id="calendar-section">Academic Calendar • Current Semester</div>
+
+    <div class="card glass">
+      <div class="card-top">
+        <div class="title-wrap">
+          <div class="icon-box">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+          </div>
+          <div class="card-title">
+            <h2 id="cal-month-label">Calendar</h2>
+            <div class="card-domain">Current Semester Schedule</div>
+          </div>
+        </div>
+        <div class="cal-nav">
+          <button type="button" class="mini-btn" onclick="shiftMonth(-1)" title="Previous Month">‹</button>
+          <button type="button" class="mini-btn accent-btn" onclick="goToday()" title="Jump to Today">Today</button>
+          <button type="button" class="mini-btn" onclick="shiftMonth(1)" title="Next Month">›</button>
+        </div>
+      </div>
+
+      <div class="cal-weekdays"><span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span></div>
+      <div class="cal-grid" id="cal-grid"></div>
+
+      <div class="cal-upcoming-wrap">
+        <div class="cal-panel-head">
+          <div class="cal-panel-title">Upcoming Schedule &amp; Submission Days</div>
+          <div class="cal-legend">
+            <span><i class="cal-dot submission"></i>Submission</span>
+            <span><i class="cal-dot exam"></i>Exam</span>
+            <span><i class="cal-dot holiday"></i>Holiday</span>
+            <span><i class="cal-dot milestone"></i>Milestone</span>
+          </div>
+        </div>
+        <div class="mail-digest-box" id="cal-upcoming-list" style="margin-top:0; max-height:178px;"></div>
+      </div>
+    </div>
+
+    <!-- Credentials Vault (Eye Toggle on Passwords, No Test/Course/Sem) -->
+    <details class="glass" id="vault-details">
+      <summary>
+        <div class="summary-left">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          Credentials Vault
+        </div>
+        <svg class="chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+      </summary>
+
+      <div class="vault-name-wrap">
+        <div class="profile-bar">
+          <label for="vault_full_name">Full Name</label>
+          <input id="vault_full_name" placeholder="Enter your full name" value="{{ student_name }}" autocomplete="off">
+        </div>
+      </div>
+
+      <div class="cred-grid">
+        <div class="cred-box">
+          <div class="cred-header">
+            <h4>Rajagiri Wi-Fi</h4>
+            <div class="cred-header-right">
+              <span class="saved-tag {{ 'visible' if saved.get('wifi') else '' }}" id="saved_wifi">Saved</span>
+            </div>
+          </div>
+          <div class="input-wrap"><input id="wifi_user" placeholder="Wi-Fi Username" value="{{ users.get('wifi', '') }}" autocomplete="off"></div>
+          <div class="input-wrap has-eye">
+            <input id="wifi_pass" type="password" placeholder="{{ '•••••••• (Leave blank to keep)' if saved.get('wifi') else 'Wi-Fi Password' }}" autocomplete="new-password">
+            <button type="button" class="eye-btn" onclick="togglePass('wifi_pass', this)" title="Show / hide password">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="cred-box">
+          <div class="cred-header">
+            <h4>Fedena ERP</h4>
+            <div class="cred-header-right">
+              <span class="saved-tag {{ 'visible' if saved.get('fedena') else '' }}" id="saved_fedena">Saved</span>
+            </div>
+          </div>
+          <div class="input-wrap"><input id="fedena_user" placeholder="Fedena Username" value="{{ users.get('fedena', '') }}" autocomplete="off"></div>
+          <div class="input-wrap has-eye">
+            <input id="fedena_pass" type="password" placeholder="{{ '•••••••• (Leave blank to keep)' if saved.get('fedena') else 'Fedena Password' }}" autocomplete="new-password">
+            <button type="button" class="eye-btn" onclick="togglePass('fedena_pass', this)" title="Show / hide password">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="cred-box">
+          <div class="cred-header">
+            <h4>Moodle LMS</h4>
+            <div class="cred-header-right">
+              <span class="saved-tag {{ 'visible' if saved.get('lms') else '' }}" id="saved_lms">Saved</span>
+            </div>
+          </div>
+          <div class="input-wrap"><input id="lms_user" placeholder="LMS Username" value="{{ users.get('lms', '') }}" autocomplete="off"></div>
+          <div class="input-wrap has-eye">
+            <input id="lms_pass" type="password" placeholder="{{ '•••••••• (Leave blank to keep)' if saved.get('lms') else 'LMS Password' }}" autocomplete="new-password">
+            <button type="button" class="eye-btn" onclick="togglePass('lms_pass', this)" title="Show / hide password">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="cred-box">
+          <div class="cred-header">
+            <h4>College Mail</h4>
+            <div class="cred-header-right">
+              <span class="saved-tag {{ 'visible' if saved.get('mail') else '' }}" id="saved_mail">Saved</span>
+            </div>
+          </div>
+          <div class="input-wrap"><input id="mail_user" placeholder="College Email (e.g. username@rajagiri.edu)" value="{{ users.get('mail', '') }}" autocomplete="off"></div>
+          <div class="input-wrap has-eye">
+            <input id="mail_pass" type="password" placeholder="{{ '•••••••• (Leave blank to keep)' if saved.get('mail') else 'College Mail Password' }}" autocomplete="new-password">
+            <button type="button" class="eye-btn" onclick="togglePass('mail_pass', this)" title="Show / hide password">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="vault-footer">
+        <button type="button" class="mini-btn ghost-btn" onclick="openSetupOverlay()">Setup Wizard</button>
+        <div class="vault-actions">
+          <button type="button" class="mini-btn danger-btn" onclick="openWipeModal()" title="Erase all saved credentials from this PC">Clear Vault</button>
+          <button class="save-btn" id="vault-save-btn" onclick="saveCreds()">Save Changes</button>
+        </div>
+      </div>
+    </details>
+  </div>
+
+  <!-- Course Notes & Class Video Modal -->
+  <div class="modal-backdrop" id="course-modal-backdrop" onclick="if(event.target===this) closeCourseModal()">
+    <div class="course-modal">
+      <div class="modal-head">
+        <div><h3 id="cm-title">Course Notes</h3><div class="modal-sub" id="cm-sub">Loading modules...</div></div>
+        <div class="modal-actions">
+          <button type="button" class="mini-btn" id="cm-refresh-btn" onclick="loadCourseModules(true)">Refresh</button>
+          <button type="button" class="mini-btn" onclick="openSubjectFolder()">Notes Folder</button>
+          <button type="button" class="mini-btn" onclick="openCurrentCourseInMoodle()">Open Moodle</button>
+          <button type="button" class="mini-btn" onclick="closeCourseModal()" title="Close (Esc)">×</button>
+        </div>
+      </div>
+      <div class="mod-tabs" id="cm-tabs"></div>
+      <div class="video-stage" id="cm-video-stage">
+        <div class="video-stage-bar">
+          <span id="cm-video-title">Class Video</span>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="mini-btn" id="cm-video-ext-btn" onclick="openExternalVideo()">Open External</button>
+            <button type="button" class="mini-btn" onclick="closeVideoPlayer()">Close Player</button>
+          </div>
+        </div>
+        <div class="video-frame-wrap" id="cm-video-wrap"></div>
+      </div>
+      <div class="mod-files" id="cm-files"></div>
+    </div>
+  </div>
+
+  <!-- Full Mail Reader Modal -->
+  <div class="modal-backdrop" id="mail-modal-backdrop" onclick="if(event.target===this) closeMailModal()">
+    <div class="course-modal">
+      <div class="modal-head">
+        <div style="min-width:0;">
+          <div style="display:flex;align-items:center;gap:7px;margin-bottom:4px;">
+            <span class="mail-tag" id="mm-tag">Circular</span>
+            <span class="modal-sub" id="mm-time" style="margin:0;"></span>
+          </div>
+          <h3 id="mm-subject">Email Subject</h3>
+          <div class="modal-sub" id="mm-sender"></div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="mini-btn accent-btn" onclick="goToActiveMailInGmail()">Go to Mail ↗</button>
+          <button type="button" class="mini-btn" id="mm-cal-btn" onclick="addActiveMailToCalendar()">+ Calendar</button>
+          <button type="button" class="mini-btn" onclick="closeMailModal()" title="Close (Esc)">×</button>
+        </div>
+      </div>
+      <div class="mail-summary-banner" id="mm-summary"></div>
+      <div class="mail-action-strip" id="mm-links"></div>
+      <div class="mail-body-box" id="mm-body"></div>
+      <div class="mail-attach-list" id="mm-attachments"></div>
+    </div>
+  </div>
+
+  <script>
+    const HUB_TOKEN = {{ hub_token | tojson }};
+    const _rawFetch = window.fetch.bind(window);
+    window.fetch = (input, init = {}) => {
+      const url = typeof input === "string" ? input : (input && input.url) || "";
+      if (url.startsWith("/api/")) {
+        const headers = new Headers(init.headers || {});
+        headers.set("X-Hub-Token", HUB_TOKEN);
+        init = { ...init, headers };
+      }
+      return _rawFetch(input, init);
+    };
+
+    const EYE_OPEN_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
+    const EYE_OFF_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
+    const SERVICE_LABELS = { wifi: "Rajagiri Wi-Fi", fedena: "Fedena ERP", lms: "Moodle LMS", moodle: "Moodle LMS", mail: "College Mail" };
+
+    let toastTimer, currentWifiState = "unconfigured", connectedSsid = "", lastSyncedSsid = "", wifiBusy = false, sessionStartEpoch = null;
+    let mailCache = {{ mail_cache | tojson }};
+    let fedenaCache = {{ fedena_cache | tojson }};
+    let moodleCache = {{ moodle_cache | tojson }};
+    let calData = {{ calendar_data | tojson }};
+    let savedStatus = {{ saved | tojson }};
+    let studentName = {{ student_name | tojson }};
+    let needsSetup = {{ needs_setup | tojson }};
+    let lastAuthErrorServices = [], welcomeLoaderActive = false;
+
+    const escHtml = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    const normalizeServiceKey = (k) => k === "moodle" ? "lms" : k;
+
+    function togglePass(inputId, btn) {
+      const el = document.getElementById(inputId);
+      if (!el) return;
+      const isHidden = el.type === "password";
+      el.type = isHidden ? "text" : "password";
+      btn.innerHTML = isHidden ? EYE_OFF_SVG : EYE_OPEN_SVG;
+      btn.style.color = isHidden ? "var(--text-primary)" : "var(--text-muted)";
+    }
+
+    function resetPassInput(el, placeholderText) {
+      if (!el) return;
+      el.type = "password";
+      el.value = "";
+      if (placeholderText) el.placeholder = placeholderText;
+      const eye = el.parentElement && el.parentElement.querySelector(".eye-btn");
+      if (eye) { eye.innerHTML = EYE_OPEN_SVG; eye.style.color = "var(--text-muted)"; }
+    }
+
+    function cleanNetName(name) {
+      const s = String(name || "").trim(), low = s.toLowerCase();
+      if (low === "auto") return "Auto";
+      if (/^rajagiri[\s_-]*2$/.test(low) || /^_owetm_rajagiri[\s_-]+2(\D|$)/.test(low)) return "Rajagiri 2";
+      if (/^rajagiri$/.test(low) || low.includes("rajagiri")) return "Rajagiri";
+      return s;
+    }
+
+    document.querySelectorAll(".card").forEach(card => {
+      card.addEventListener("mousemove", (e) => {
+        const r = card.getBoundingClientRect();
+        card.style.setProperty("--mx", `${e.clientX - r.left}px`);
+        card.style.setProperty("--my", `${e.clientY - r.top}px`);
+      });
+    });
+    document.querySelectorAll("input").forEach(inp => inp.addEventListener("input", () => inp.classList.remove("input-error")));
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { closeAuthErrorModal(); closeWipeModal(); closeCourseModal(); closeMailModal(); }
+    });
+
+    function showToast(msg, ok = true) {
+      const t = document.getElementById("toast"), dot = document.getElementById("toast-dot");
+      document.getElementById("toast-msg").textContent = msg;
+      dot.style.background = ok ? "#10b981" : "#ef4444";
+      dot.style.boxShadow = ok ? "0 0 8px rgba(16, 185, 129, 0.7)" : "0 0 8px rgba(239, 68, 68, 0.7)";
+      t.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => t.classList.remove("show"), 3600);
+    }
+
+    function updateGreeting(name = studentName) {
+      studentName = String(name || "").trim();
+      document.getElementById("greeting-text").textContent = studentName ? `Welcome to Rajagiri Hub, ${studentName}` : "Welcome to Rajagiri Hub";
+    }
+
+    function updateSetupProgressPill() {
+      const count = ["wifi", "fedena", "lms", "mail"].filter(k => !!savedStatus[k]).length;
+      const pill = document.getElementById("setup-progress-pill"), txt = document.getElementById("setup-progress-text");
+      if (!pill || !txt) return;
+      if (count < 4) { txt.textContent = `Setup ${count}/4`; pill.style.display = "inline-flex"; }
+      else { pill.style.display = "none"; }
+    }
+
+    function updateClock() {
+      const now = new Date();
+      document.getElementById("clock-time").textContent = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      document.getElementById("clock-date").textContent = now.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+    }
+    updateGreeting();
+    updateSetupProgressPill();
+    updateClock();
+    setInterval(updateClock, 15000);
+
+    function jumpToCalendar() {
+      const el = document.getElementById("calendar-section");
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+
+    function openVaultForService(serviceKey = "", highlightError = false) {
+      const details = document.getElementById("vault-details");
+      if (details) { details.open = true; details.scrollIntoView({ behavior: "smooth", block: "center" }); }
+      if (serviceKey) {
+        const key = normalizeServiceKey(serviceKey);
+        const uEl = document.getElementById(`${key}_user`), pEl = document.getElementById(`${key}_pass`);
+        if (highlightError) { if (uEl) uEl.classList.add("input-error"); if (pEl) pEl.classList.add("input-error"); }
+        setTimeout(() => { if (uEl && !uEl.value) uEl.focus(); else if (pEl) pEl.focus(); }, 220);
+      }
+    }
+
+    function renderUptime() {
+      const el = document.getElementById("tele-uptime");
+      if (!sessionStartEpoch) { el.textContent = "Idle"; return; }
+      const sec = Math.max(0, Math.floor(Date.now() / 1000 - sessionStartEpoch));
+      const hrs = Math.floor(sec / 3600), mins = Math.floor((sec % 3600) / 60), rem = sec % 60;
+      const pad = n => String(n).padStart(2, "0");
+      el.textContent = hrs > 0 ? `${hrs}h ${pad(mins)}m` : `${pad(mins)}:${pad(rem)}`;
+    }
+    setInterval(renderUptime, 1000);
+
+    const themes = [{ cls: "", label: "Obsidian" }, { cls: "theme-slate", label: "Arctic Slate" }, { cls: "theme-emerald", label: "Emerald Matte" }];
+    let themeIndex = (parseInt(localStorage.getItem("rajagiri_pro_theme") || "0", 10)) % themes.length;
+    function applyTheme(idx) {
+      document.body.classList.remove("theme-slate", "theme-emerald");
+      if (themes[idx].cls) document.body.classList.add(themes[idx].cls);
+      document.getElementById("theme-label").textContent = themes[idx].label;
+      localStorage.setItem("rajagiri_pro_theme", idx);
+    }
+    function cycleTheme() { themeIndex = (themeIndex + 1) % themes.length; applyTheme(themeIndex); }
+    applyTheme(themeIndex);
+
+    // ---------------- Welcome Loading Screen ----------------
+
+    function openWelcomeLoader(name = studentName, snap = null) {
+      const displayName = String(name || "").trim();
+      document.getElementById("loader-title").textContent = displayName ? `Welcome to Rajagiri Hub, ${displayName}` : "Welcome to Rajagiri Hub";
+      document.getElementById("loader-sub").textContent = "Connecting campus Wi-Fi and syncing your accounts...";
+      welcomeLoaderActive = true;
+      document.body.classList.add("loader-open");
+      document.getElementById("welcome-loader").classList.add("open");
+      if (snap) updateWelcomeLoaderSteps(snap.steps || {});
+    }
+
+    function updateWelcomeLoaderSteps(steps = {}) {
+      const labels = { idle: "Waiting", queued: "Queued", syncing: "Syncing...", done: "Ready", skipped: "Skipped", offline: "Offline", needs_login: "Sign-In Req", auth_error: "Wrong Login", error: "Failed" };
+      ["wifi", "fedena", "moodle", "mail"].forEach(k => {
+        const el = document.getElementById(`ls-${k}`);
+        if (!el) return;
+        const st = steps[k] || "skipped";
+        el.className = `loader-pill ${st}`;
+        el.textContent = labels[st] || st;
+      });
+    }
+
+    function closeWelcomeLoader() {
+      welcomeLoaderActive = false;
+      document.body.classList.remove("loader-open");
+      document.getElementById("welcome-loader").classList.remove("open");
+    }
+
+    // ---------------- Invalid Credentials Popup ----------------
+
+    function showAuthErrorModal(authErrorsObj) {
+      if (!authErrorsObj || typeof authErrorsObj !== "object") return;
+      const entries = Object.entries(authErrorsObj).filter(([, msg]) => !!msg);
+      if (entries.length === 0) return;
+      lastAuthErrorServices = entries.map(([svc]) => normalizeServiceKey(svc));
+      document.getElementById("auth-err-list").innerHTML = entries.map(([svc, msg]) =>
+        `<div class="auth-err-row"><b>${escHtml(SERVICE_LABELS[svc] || svc)}:</b> ${escHtml(msg)}</div>`
+      ).join("");
+      document.getElementById("auth-error-modal").classList.add("open");
+    }
+    function closeAuthErrorModal() { document.getElementById("auth-error-modal").classList.remove("open"); }
+    function fixAuthErrorsInVault() {
+      closeAuthErrorModal();
+      const details = document.getElementById("vault-details");
+      if (details) { details.open = true; details.scrollIntoView({ behavior: "smooth", block: "center" }); }
+      document.querySelectorAll("#vault-details input").forEach(el => el.classList.remove("input-error"));
+      let firstFocus = null;
+      lastAuthErrorServices.forEach(key => {
+        const uEl = document.getElementById(`${key}_user`), pEl = document.getElementById(`${key}_pass`);
+        if (uEl) uEl.classList.add("input-error");
+        if (pEl) { pEl.classList.add("input-error"); if (!firstFocus) firstFocus = pEl; }
+      });
+      if (firstFocus) setTimeout(() => firstFocus.focus(), 200);
+    }
+
+    // ---------------- Setup Wizard ----------------
+
+    function openSetupOverlay() {
+      document.getElementById("su_full_name").value = studentName || "";
+      document.getElementById("setup-close-btn").style.display = savedStatus.wifi ? "inline-flex" : "none";
+      const ph = { wifi: "Wi-Fi Password", fedena: "Fedena Password", lms: "LMS Password", mail: "College Mail Password" };
+
+      ["wifi", "fedena", "lms", "mail"].forEach(s => {
+        const vUser = document.getElementById(`${s}_user`), suUser = document.getElementById(`su_${s}_user`), suPass = document.getElementById(`su_${s}_pass`), suTag = document.getElementById(`su_saved_${s}`);
+        if (suUser && vUser) { suUser.value = vUser.value; suUser.classList.remove("input-error"); }
+        if (suPass) { suPass.classList.remove("input-error"); resetPassInput(suPass, savedStatus[s] ? "•••••••• (Leave blank to keep)" : ph[s]); }
+        if (suTag) suTag.classList.toggle("visible", !!savedStatus[s]);
+      });
+      document.body.classList.add("setup-open");
+      document.getElementById("setup-overlay").classList.add("open");
+    }
+
+    function closeSetupOverlay() {
+      document.body.classList.remove("setup-open");
+      document.getElementById("setup-overlay").classList.remove("open");
+    }
+
+    async function completeSetup() {
+      const services = ["wifi", "fedena", "lms", "mail"];
+      const body = {};
+      let firstError = "";
+      document.querySelectorAll("#setup-overlay input").forEach(el => el.classList.remove("input-error"));
+
+      const nameEl = document.getElementById("su_full_name");
+      body.full_name = nameEl.value.trim();
+      if (!body.full_name) { nameEl.classList.add("input-error"); firstError = "Enter your full name"; }
+
+      const wuEl = document.getElementById("su_wifi_user"), wpEl = document.getElementById("su_wifi_pass");
+      const wu = wuEl.value.trim(), wp = wpEl.value;
+      if (!wu) { wuEl.classList.add("input-error"); if (!firstError) firstError = "Rajagiri Wi-Fi username is required"; }
+      if (!wp && !savedStatus.wifi) { wpEl.classList.add("input-error"); if (!firstError) firstError = "Rajagiri Wi-Fi password is required"; }
+      body.wifi_user = wu; body.wifi_pass = wp;
+
+      for (const s of ["fedena", "lms", "mail"]) {
+        const uEl = document.getElementById(`su_${s}_user`), pEl = document.getElementById(`su_${s}_pass`);
+        const u = uEl.value.trim(), p = pEl.value;
+        if (!u && !p) { body[`${s}_user`] = ""; body[`${s}_pass`] = ""; continue; }
+        if (s === "mail" && u && !/^[^\s@]+@rajagiri\.edu$/i.test(u)) { uEl.classList.add("input-error"); if (!firstError) firstError = "College Mail must end with @rajagiri.edu"; }
+        if (p && !u) { uEl.classList.add("input-error"); if (!firstError) firstError = `Enter username for ${SERVICE_LABELS[s]}`; }
+        if (u && !p && !savedStatus[s]) { pEl.classList.add("input-error"); if (!firstError) firstError = `Enter password for ${SERVICE_LABELS[s]}`; }
+        body[`${s}_user`] = u; body[`${s}_pass`] = p;
+      }
+
+      if (firstError) { showToast(firstError, false); return; }
+
+      const btn = document.getElementById("setup-submit-btn");
+      btn.disabled = true; btn.textContent = "Saving...";
+      try {
+        const res = await fetch("/api/setup/complete", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          if (data.field) { const bad = document.getElementById(`su_${data.field}`); if (bad) bad.classList.add("input-error"); }
+          showToast(data.message || "Please check your credentials.", false);
+          return;
+        }
+        needsSetup = false;
+        savedStatus = data.saved || {};
+        updateGreeting(data.student_name);
+        updateSetupProgressPill();
+
+        document.getElementById("vault_full_name").value = studentName;
+        if (data.mail_email) document.getElementById("mail-card-email").textContent = data.mail_email;
+        services.forEach(s => {
+          const vU = document.getElementById(`${s}_user`), vP = document.getElementById(`${s}_pass`), badge = document.getElementById(`saved_${s}`);
+          if (vU && body[`${s}_user`]) vU.value = body[`${s}_user`];
+          if (vP && savedStatus[s]) resetPassInput(vP, "•••••••• (Leave blank to keep)");
+          if (badge) badge.classList.toggle("visible", !!savedStatus[s]);
+        });
+
+        closeSetupOverlay();
+        renderFedenaAttendance(fedenaCache);
+        renderMoodleData(moodleCache);
+        renderMailSummary(mailCache);
+
+        if (data.started_sync && data.startup) {
+          openWelcomeLoader(studentName, data.startup);
+          applyStartupSnapshot(data.startup, false);
+          startStartupPolling();
+        } else {
+          checkWifiStatus(false);
+          showToast(data.message || "Setup saved!", true);
+        }
+      } catch {
+        showToast("Could not complete setup.", false);
+      } finally {
+        btn.disabled = false; btn.textContent = "Save & Sync";
+      }
+    }
+
+    // ---------------- Wi-Fi Logic ----------------
+
+    function handleWifiPillClick() {
+      if (!savedStatus.wifi) { openVaultForService("wifi"); showToast("Enter Rajagiri Wi-Fi credentials first.", false); return; }
+      checkWifiStatus(true);
+    }
+
+    function updateWifiMainButton() {
+      const btn = document.getElementById("wifi-main-btn"), label = document.getElementById("wifi-main-btn-text"), icon = document.getElementById("wifi-main-btn-icon");
+      const selectedNet = document.getElementById("wifi-network-select").value;
+      const speedBtn = document.getElementById("speed-btn"), smartBtn = document.getElementById("smart-btn");
+      if (!btn || wifiBusy) return;
+      btn.disabled = false; btn.classList.remove("is-disconnect"); icon.style.display = "inline";
+
+      if (!savedStatus.wifi || currentWifiState === "unconfigured") {
+        label.textContent = "Set Up Wi-Fi in Vault"; btn.dataset.action = "setup_vault";
+        if (speedBtn) speedBtn.disabled = true; if (smartBtn) smartBtn.disabled = true;
+        return;
+      }
+      if (speedBtn && speedBtn.textContent !== "Testing...") speedBtn.disabled = false;
+      if (smartBtn && smartBtn.textContent !== "Testing...") smartBtn.disabled = false;
+
+      if (currentWifiState === "connected") {
+        if (selectedNet !== "Auto" && connectedSsid && selectedNet !== connectedSsid) {
+          label.textContent = `Switch to ${selectedNet}`; btn.dataset.action = "connect";
+        } else {
+          label.textContent = "Disconnect Wi-Fi"; btn.classList.add("is-disconnect"); btn.dataset.action = "disconnect"; icon.style.display = "none";
+        }
+      } else if (currentWifiState === "login_needed") {
+        label.textContent = selectedNet === "Auto" ? `Connect Best (${connectedSsid || "Campus"})` : (connectedSsid && selectedNet !== connectedSsid ? `Switch to ${selectedNet}` : `Authenticate ${connectedSsid || selectedNet}`);
+        btn.dataset.action = "connect";
+      } else {
+        label.textContent = selectedNet === "Auto" ? "Connect Best Wi-Fi" : `Connect to ${selectedNet}`; btn.dataset.action = "connect";
+      }
+    }
+
+    async function handleWifiMainAction() {
+      const act = document.getElementById("wifi-main-btn").dataset.action;
+      if (act === "setup_vault") { openVaultForService("wifi"); return; }
+      if (act === "disconnect") await disconnectWifi(); else await connectWifi();
+    }
+
+    function renderUnconfiguredWifi() {
+      currentWifiState = "unconfigured"; connectedSsid = ""; sessionStartEpoch = null;
+      document.getElementById("wifi-status-pill").className = "pill-btn";
+      document.getElementById("wifi-status-text").textContent = "Not Set Up";
+      document.getElementById("wifi-card-badge").textContent = "Not Set Up";
+      document.getElementById("wifi-card-dot").style.background = "#71717a";
+      document.getElementById("tele-net").textContent = "--";
+      document.getElementById("tele-ping").textContent = "-- ms";
+      document.getElementById("speed-btn").textContent = "Speed";
+      document.getElementById("switch-note").textContent = "Enter Wi-Fi credentials in Credentials Vault to connect.";
+      renderUptime(); updateWifiMainButton();
+    }
+
+    async function checkWifiStatus(notify = false) {
+      if (!savedStatus.wifi) { renderUnconfiguredWifi(); return; }
+      const pill = document.getElementById("wifi-status-pill"), text = document.getElementById("wifi-status-text");
+      const cardBadge = document.getElementById("wifi-card-badge"), cardDot = document.getElementById("wifi-card-dot");
+      const netEl = document.getElementById("tele-net"), pingEl = document.getElementById("tele-ping"), noteEl = document.getElementById("switch-note");
+      const netSelect = document.getElementById("wifi-network-select"), portalEl = document.getElementById("wifi-portal-domain");
+      try {
+        const res = await fetch(notify ? "/api/wifi/status?force=1" : "/api/wifi/status");
+        const data = await res.json();
+        if (data.state === "unconfigured" || data.configured === false) { renderUnconfiguredWifi(); return; }
+        currentWifiState = data.state; connectedSsid = cleanNetName(data.connected_ssid || "");
+        const netLabel = cleanNetName(data.network_name || "Offline") || "Offline";
+        const displayBadge = data.state === "connected" && data.on_campus ? `${netLabel} Active` : data.label;
+        pill.className = `pill-btn ${data.state}`; text.textContent = displayBadge; cardBadge.textContent = displayBadge;
+        cardDot.style.background = data.state === "connected" ? "#10b981" : data.state === "login_needed" ? "#f59e0b" : "#71717a";
+        netEl.textContent = `${netLabel}${data.signal ? ` • ${data.signal}` : ""}`;
+        pingEl.textContent = data.ping_ms !== null && data.ping_ms !== undefined ? `${data.ping_ms} ms` : "-- ms";
+        if (portalEl && data.portal_host) portalEl.textContent = data.portal_host;
+        if (netSelect.value !== "Auto" && connectedSsid && (connectedSsid === "Rajagiri" || connectedSsid === "Rajagiri 2") && connectedSsid !== lastSyncedSsid) {
+          netSelect.value = connectedSsid; lastSyncedSsid = connectedSsid;
+        }
+        const speedBtn = document.getElementById("speed-btn");
+        if (!speedBtn.disabled) speedBtn.textContent = data.last_speed_mbps > 0 ? `${data.last_speed_mbps} Mbps` : "Speed";
+        if (data.switching) noteEl.textContent = "Benchmarking Rajagiri vs Rajagiri 2...";
+        else if (data.last_switch_note) noteEl.textContent = data.last_switch_note;
+        sessionStartEpoch = (data.state === "connected" && data.uptime_sec !== undefined) ? Math.floor(Date.now() / 1000) - data.uptime_sec : null;
+        renderUptime(); updateWifiMainButton();
+        if (notify) showToast(`Wi-Fi: ${displayBadge} (${netLabel})`, data.state !== "login_needed");
+      } catch {
+        currentWifiState = "offline"; connectedSsid = ""; pill.className = "pill-btn offline"; text.textContent = "Offline";
+        netEl.textContent = "Offline"; pingEl.textContent = "-- ms"; sessionStartEpoch = null; renderUptime(); updateWifiMainButton();
+      }
+    }
+    checkWifiStatus(false);
+    setTimeout(() => { if (!wifiBusy && savedStatus.wifi) checkWifiStatus(false); }, 1600);
+    setInterval(() => { if (!document.hidden && !wifiBusy && savedStatus.wifi) checkWifiStatus(false); }, 20000);
+
+    async function updateWifiSetting(key, value) {
+      await fetch("/api/wifi/settings", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ [key]: value }) });
+      if (key === "campus_ssid") updateWifiMainButton();
+      const labels = { keep_alive: value ? "Keep-Alive on (60s)" : "Keep-Alive off", auto_connect: value ? "Auto-Start on" : "Auto-Start off", auto_switch: value ? "Auto-Switch on" : "Auto-Switch off", min_speed_mbps: `Auto-Switch threshold: ${value} Mbps`, campus_ssid: value === "Auto" ? "Network: Auto (Best)" : `Selected: ${value}` };
+      if (labels[key]) showToast(labels[key], true);
+    }
+
+    async function runSpeedTest() {
+      if (!savedStatus.wifi) { openVaultForService("wifi"); return; }
+      const btn = document.getElementById("speed-btn"); btn.disabled = true; btn.textContent = "Testing...";
+      showToast("Running quick speed check...", true);
+      try {
+        const res = await fetch("/api/wifi/speedtest", { method: "POST" }); const data = await res.json();
+        showToast(data.message, data.ok); btn.textContent = data.ok && data.mbps > 0 ? `${data.mbps} Mbps` : "Speed";
+        if (data.ping_ms) document.getElementById("tele-ping").textContent = `${data.ping_ms} ms`;
+      } catch { btn.textContent = "Speed"; showToast("Speed test failed.", false); } finally { btn.disabled = false; }
+    }
+
+    async function smartSwitch() {
+      if (!savedStatus.wifi) { openVaultForService("wifi"); return; }
+      const btn = document.getElementById("smart-btn"), mainBtn = document.getElementById("wifi-main-btn"), noteEl = document.getElementById("switch-note"), netSelect = document.getElementById("wifi-network-select");
+      wifiBusy = true; btn.disabled = true; mainBtn.disabled = true; btn.textContent = "Testing..."; noteEl.textContent = "Comparing Rajagiri vs Rajagiri 2...";
+      showToast("Benchmarking Rajagiri vs Rajagiri 2...", true);
+      try {
+        const res = await fetch("/api/wifi/smart-switch", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({}) });
+        const data = await res.json();
+        if (data.auth_error) showAuthErrorModal({ wifi: data.message }); else showToast(data.message, data.ok);
+        noteEl.textContent = data.message;
+        if (data.active_network && netSelect.value !== "Auto") netSelect.value = cleanNetName(data.active_network);
+        if (data.ok && data.mbps > 0) document.getElementById("speed-btn").textContent = `${data.mbps} Mbps`;
+      } catch { showToast("Smart switch failed.", false); } finally { wifiBusy = false; btn.disabled = false; btn.textContent = "Best Net"; await checkWifiStatus(false); }
+    }
+
+    async function connectWifi() {
+      if (!savedStatus.wifi) { openVaultForService("wifi"); return false; }
+      const btn = document.getElementById("wifi-main-btn"), label = document.getElementById("wifi-main-btn-text"), network = document.getElementById("wifi-network-select").value;
+      wifiBusy = true; btn.disabled = true; btn.classList.remove("is-disconnect"); label.textContent = `Connecting...`;
+      showToast(`Connecting to ${network === "Auto" ? "best Wi-Fi" : network}...`, true);
+      try {
+        const res = await fetch("/api/wifi/connect", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ network }) });
+        const data = await res.json();
+        if (data.auth_error) showAuthErrorModal({ wifi: data.message });
+        else if (data.needs_creds) { showToast(data.message, false); openVaultForService("wifi"); }
+        else showToast(data.message, data.ok);
+        return data.ok;
+      } catch { showToast("Connection failed.", false); return false; } finally { wifiBusy = false; await checkWifiStatus(false); }
+    }
+
+    async function disconnectWifi() {
+      const btn = document.getElementById("wifi-main-btn"), label = document.getElementById("wifi-main-btn-text");
+      wifiBusy = true; btn.disabled = true; label.textContent = "Disconnecting...";
+      try {
+        const res = await fetch("/api/wifi/disconnect", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({}) });
+        const data = await res.json(); showToast(data.message, data.ok);
+      } catch { showToast("Disconnect failed.", false); } finally { wifiBusy = false; await checkWifiStatus(false); }
+    }
+
+    // ---------------- Fedena ERP ----------------
+
+    function renderFedenaAttendance(cache) {
+      fedenaCache = cache || {};
+      const box = document.getElementById("fedena-digest-box"), badge = document.getElementById("fedena-card-badge"), dot = document.getElementById("fedena-card-dot"), meta = document.getElementById("fedena-sub-meta");
+      if (!savedStatus.fedena) {
+        badge.textContent = "Not Set Up"; dot.style.background = "#71717a"; meta.textContent = "fedena.rajagiri.edu";
+        box.innerHTML = `<div class="connect-cta-box"><span class="connect-cta-text">Connect your Fedena account to view live attendance.</span><button type="button" class="mini-btn accent-btn" onclick="openVaultForService('fedena')">Connect Account</button></div>`;
+        return;
+      }
+      const ov = fedenaCache.overall || { status: "empty", pct: null, margin_text: "" }, subs = fedenaCache.subjects || [];
+      if (ov.status && ov.status !== "empty" && ov.pct !== null && ov.pct !== undefined) {
+        badge.textContent = `${ov.pct}%`; dot.style.background = ov.status === "safe" ? "#10b981" : ov.status === "warning" ? "#f59e0b" : "#ef4444";
+        meta.textContent = ov.margin_text + (fedenaCache.last_synced ? ` • ${fedenaCache.last_synced}` : "");
+      } else if (ov.status === "pending") {
+        badge.textContent = "Synced"; dot.style.background = "#10b981"; meta.textContent = "No classes held yet" + (fedenaCache.last_synced ? ` • ${fedenaCache.last_synced}` : "");
+      } else { badge.textContent = "Ready"; dot.style.background = "#10b981"; meta.textContent = "fedena.rajagiri.edu"; }
+
+      if (subs.length === 0 && ov.status === "empty") { box.innerHTML = `<div class="mail-empty">Click <b>Sync</b> to fetch attendance and 75% safe-skip hours.</div>`; return; }
+      if (subs.length === 0) {
+        const cls = ov.status === "danger" ? "fee" : (ov.status === "warning" ? "exam" : "");
+        box.innerHTML = `<div class="mail-item" onclick="openFedena()"><div class="mail-item-top"><span class="mail-subj">Overall Attendance (${fedenaCache.present || 0}/${fedenaCache.total || 0})</span><span class="mail-tag ${cls}">${ov.pct}%</span></div><div class="mail-sum">${escHtml(ov.margin_text)}</div></div>`;
+        return;
+      }
+      box.innerHTML = subs.map(s => {
+        const isP = s.status === "pending" || s.pct === null || s.pct === undefined;
+        const cls = s.status === "danger" ? "fee" : (s.status === "warning" ? "exam" : "");
+        return `<div class="mail-item" onclick="openFedena()"><div class="mail-item-top"><span class="mail-subj">${escHtml(s.name)}</span><span class="mail-tag ${cls}">${isP ? "—" : `${s.pct}%`}</span></div><div class="mail-sum">${s.code ? `${escHtml(s.code)} • ` : ""}${!isP && s.total > 0 ? `${s.present}/${s.total} hrs • ` : ""}${escHtml(s.margin_text)}${s.od > 0 ? ` (+${s.od} OD)` : ""}</div></div>`;
+      }).join("");
+    }
+
+    async function refreshFedenaData() {
+      if (!savedStatus.fedena) { renderFedenaAttendance({}); return; }
+      try { const out = await (await fetch("/api/fedena/data")).json(); if (out.ok && out.data) renderFedenaAttendance(out.data); } catch {}
+    }
+
+    async function syncFedena() {
+      if (!savedStatus.fedena) { showToast("Connect Fedena ERP first.", false); openVaultForService("fedena"); return; }
+      const btn = document.getElementById("fedena-sync-btn"); btn.disabled = true; btn.textContent = "Syncing...";
+      showToast("Syncing Fedena attendance...", true);
+      try {
+        const out = await (await fetch("/api/fedena/sync", { method: "POST" })).json();
+        if (out.auth_error) showAuthErrorModal({ fedena: out.message });
+        else if (out.needs_creds) { showToast(out.message, false); openVaultForService("fedena"); }
+        else showToast(out.message || "Fedena synced.", out.ok);
+        if (out.data) renderFedenaAttendance(out.data);
+      } catch { showToast("Fedena sync failed.", false); } finally { btn.disabled = false; btn.textContent = "Sync"; }
+    }
+    renderFedenaAttendance(fedenaCache);
+
+    // ---------------- Moodle LMS ----------------
+
+    let activeCourse = null, activeSections = [], activeModTab = 0, activeExternalVideoUrl = "";
+    function openMoodleItem(idx, type) {
+      if (type === "deadline") { const d = (moodleCache.deadlines || [])[idx]; openLms(d && d.url ? d.url : ""); return; }
+      const c = (moodleCache.courses || [])[idx]; if (c) openCourseModal(c);
+    }
+    async function openCourseModal(course) {
+      activeCourse = course; activeSections = []; activeModTab = 0; closeVideoPlayer();
+      document.getElementById("cm-title").textContent = course.name || "Course Notes";
+      document.getElementById("cm-sub").textContent = `${course.code || "Current Sem"} • Loading modules...`;
+      document.getElementById("cm-tabs").innerHTML = "";
+      document.getElementById("cm-files").innerHTML = `<div class="mail-empty">Fetching modules &amp; class videos...</div>`;
+      document.getElementById("course-modal-backdrop").classList.add("open");
+      await loadCourseModules(false);
+    }
+    function closeCourseModal() { closeVideoPlayer(); document.getElementById("course-modal-backdrop").classList.remove("open"); }
+
+    async function loadCourseModules(force = false) {
+      if (!activeCourse) return;
+      const btn = document.getElementById("cm-refresh-btn"); btn.disabled = true; btn.textContent = "Loading...";
+      try {
+        const out = await (await fetch("/api/moodle/course", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ course_id: activeCourse.id || 0, course_name: activeCourse.name || "", course_url: activeCourse.url || "", force }) })).json();
+        if (!out.ok) { showToast(out.message || "Could not load course.", false); document.getElementById("cm-files").innerHTML = `<div class="mail-empty">${escHtml(out.message || "Failed to load modules.")}</div>`; return; }
+        activeCourse = { ...activeCourse, ...out.course }; activeSections = out.sections || [];
+        document.getElementById("cm-sub").textContent = `${activeSections.length} modules${activeCourse.last_synced ? ` • Synced ${activeCourse.last_synced}` : ""}`;
+        const fi = activeSections.findIndex(s => s.number >= 1 && (s.items || []).length > 0);
+        activeModTab = fi >= 0 ? fi : 0; renderCourseModal();
+        if (force) showToast(`Refreshed ${activeCourse.name}`, true);
+      } catch { showToast("Failed to load modules.", false); } finally { btn.disabled = false; btn.textContent = "Refresh"; }
+    }
+
+    function getAllCourseVideos() {
+      const v = []; activeSections.forEach((s, si) => (s.items || []).forEach((it, ii) => { if (it.is_video) v.push({ ...it, sectionTitle: s.title, sIdx: si, iIdx: ii }); }));
+      return v;
+    }
+    function selectModTab(tab) { activeModTab = tab; renderCourseModal(); }
+    function openNoteInMoodle(si, ii) { const it = activeSections[si] && activeSections[si].items[ii]; if (it && it.url) openLms(it.url); }
+
+    function renderCourseModal() {
+      const tabsEl = document.getElementById("cm-tabs"), filesEl = document.getElementById("cm-files"), allV = getAllCourseVideos();
+      if (!activeSections.length) { tabsEl.innerHTML = ""; filesEl.innerHTML = `<div class="mail-empty">No modules found yet. Click <b>Refresh</b> or <b>Open Moodle</b>.</div>`; return; }
+      let tabHtml = activeSections.map((s, i) => `<button type="button" class="mod-tab ${activeModTab === i ? "active" : ""}" onclick="selectModTab(${i})">${escHtml(s.title)} (${(s.items || []).length})</button>`).join("");
+      if (allV.length) tabHtml += `<button type="button" class="mod-tab video-tab ${activeModTab === "videos" ? "active" : ""}" onclick="selectModTab('videos')">Classes / Videos (${allV.length})</button>`;
+      tabsEl.innerHTML = tabHtml;
+      const list = activeModTab === "videos" ? allV : ((activeSections[activeModTab] && activeSections[activeModTab].items) || []).map((it, ii) => ({ ...it, sectionTitle: activeSections[activeModTab].title, sIdx: activeModTab, iIdx: ii }));
+      if (!list.length) { filesEl.innerHTML = `<div class="mail-empty">No notes or videos uploaded in this module yet.</div>`; return; }
+      filesEl.innerHTML = list.map(it => {
+        const ext = (it.ext || "FILE").toUpperCase(), bCls = it.is_video ? "fee" : (ext === "PDF" ? "exam" : (ext.startsWith("PPT") ? "placement" : ""));
+        let btns = it.is_video ? `<button type="button" class="mini-btn accent-btn" onclick="watchClassVideo(${it.sIdx}, ${it.iIdx})">Watch</button>` : "";
+        if (it.downloaded && it.local_path) btns += `<button type="button" class="mini-btn accent-btn" onclick="openLocalNote(${it.sIdx}, ${it.iIdx}, 'file')">Open Local</button>`;
+        else if (it.downloadable) btns += `<button type="button" class="mini-btn" id="dl_${it.sIdx}_${it.iIdx}" onclick="downloadNote(${it.sIdx}, ${it.iIdx})">Download</button>`;
+        btns += `<button type="button" class="mini-btn" onclick="openNoteInMoodle(${it.sIdx}, ${it.iIdx})">Open</button>`;
+        return `<div class="note-row"><div class="note-left"><span class="mail-tag ${bCls}">${escHtml(ext)}</span><span class="note-name" title="${escHtml(it.name)}">${escHtml(it.name)}${activeModTab === "videos" ? ` • ${escHtml(it.sectionTitle)}` : ""}</span></div><div class="note-btns">${btns}</div></div>`;
+      }).join("");
+    }
+
+    async function downloadNote(si, ii) {
+      const sec = activeSections[si], it = sec && sec.items[ii]; if (!it || !activeCourse) return;
+      const btn = document.getElementById(`dl_${si}_${ii}`); if (btn) { btn.disabled = true; btn.textContent = "Saving..."; }
+      try {
+        const out = await (await fetch("/api/moodle/download", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ course_id: activeCourse.id, course_name: activeCourse.name, module_name: sec.title, item_id: it.id, item_name: it.name, item_url: it.url }) })).json();
+        showToast(out.message || "Downloaded.", out.ok);
+        if (out.ok) { it.downloaded = true; it.local_path = out.local_path; renderCourseModal(); }
+      } catch { showToast("Download failed.", false); } finally { if (btn) { btn.disabled = false; btn.textContent = "Download"; } }
+    }
+    async function openLocalNote(si, ii, mode = "file") {
+      const it = activeSections[si] && activeSections[si].items[ii]; if (!it || !it.local_path) return;
+      const out = await (await fetch("/api/moodle/open-local", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ path: it.local_path, mode }) })).json();
+      showToast(out.message, out.ok);
+    }
+    async function openSubjectFolder() {
+      if (!activeCourse) return;
+      const out = await (await fetch("/api/moodle/open-local", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ course_name: activeCourse.name, mode: "subject_folder" }) })).json();
+      showToast(out.message, out.ok);
+    }
+    function openCurrentCourseInMoodle() { if (activeCourse && activeCourse.url) openLms(activeCourse.url); }
+    async function watchClassVideo(si, ii) {
+      const it = activeSections[si] && activeSections[si].items[ii]; if (!it) return;
+      showToast(`Loading video: ${it.name}...`, true);
+      try {
+        const out = await (await fetch("/api/moodle/video/resolve", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ item_url: it.url, item_name: it.name, item_key: it.key || "" }) })).json();
+        if (!out.ok) { showToast(out.message || "Opening in Moodle...", false); if (out.external_url) openLms(out.external_url); return; }
+        activeExternalVideoUrl = out.external_url || it.url;
+        document.getElementById("cm-video-title").textContent = `${out.title || it.name} • ${out.provider || "Class"}`;
+        const wrap = document.getElementById("cm-video-wrap");
+        if (out.kind === "iframe" && out.embed_url) wrap.innerHTML = `<iframe src="${escHtml(out.embed_url)}" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen></iframe>`;
+        else if (out.stream_url) wrap.innerHTML = `<video controls autoplay playsinline src="${escHtml(`${out.stream_url}${out.stream_url.includes("?") ? "&" : "?"}token=${encodeURIComponent(HUB_TOKEN)}`)}"></video>`;
+        document.getElementById("cm-video-stage").classList.add("open");
+      } catch { showToast("Could not load class video.", false); }
+    }
+    function closeVideoPlayer() { document.getElementById("cm-video-stage").classList.remove("open"); document.getElementById("cm-video-wrap").innerHTML = ""; }
+    function openExternalVideo() { if (activeExternalVideoUrl) openLms(activeExternalVideoUrl); }
+
+    function renderMoodleData(cache) {
+      moodleCache = cache || { deadlines: [], courses: [] };
+      const box = document.getElementById("moodle-digest-box"), badge = document.getElementById("moodle-card-badge"), dot = document.getElementById("moodle-card-dot"), meta = document.getElementById("moodle-sub-meta");
+      if (!savedStatus.lms) {
+        badge.textContent = "Not Set Up"; dot.style.background = "#71717a"; meta.textContent = "lms.rajagiri.edu";
+        box.innerHTML = `<div class="connect-cta-box"><span class="connect-cta-text">Connect Moodle LMS to view deadlines, notes &amp; videos.</span><button type="button" class="mini-btn accent-btn" onclick="openVaultForService('lms')">Connect Account</button></div>`;
+        return;
+      }
+      const deadlines = moodleCache.deadlines || [], courses = moodleCache.courses || [];
+      if (deadlines.length) {
+        badge.textContent = `${deadlines.length} Due`; dot.style.background = deadlines.some(d => d.urgency === "urgent") ? "#ef4444" : "#f59e0b";
+        meta.textContent = `${courses.length} courses${moodleCache.last_synced ? ` • ${moodleCache.last_synced}` : ""}`;
+      } else if (courses.length) {
+        badge.textContent = `${courses.length} Courses`; dot.style.background = "#10b981";
+        meta.textContent = `No deadlines due${moodleCache.last_synced ? ` • ${moodleCache.last_synced}` : ""}`;
+      } else { badge.textContent = moodleCache.last_synced ? "Synced" : "Ready"; dot.style.background = "#10b981"; meta.textContent = "lms.rajagiri.edu"; }
+
+      if (!deadlines.length && !courses.length) { box.innerHTML = `<div class="mail-empty">Click <b>Sync</b> to fetch upcoming assignments and courses.</div>`; return; }
+      const dHtml = deadlines.map((d, i) => `<div class="mail-item" onclick="openMoodleItem(${i}, 'deadline')"><div class="mail-item-top"><span class="mail-subj">${escHtml(d.title)}</span><span class="mail-tag ${d.urgency === "urgent" ? "fee" : (d.urgency === "soon" ? "exam" : "")}">${escHtml(d.due_text)}</span></div><div class="mail-sum">${escHtml(d.course)} • ${escHtml(d.module)}</div></div>`).join("");
+      const cHtml = courses.map((c, i) => `<div class="mail-item" onclick="openMoodleItem(${i}, 'course')"><div class="mail-item-top"><span class="mail-subj">${escHtml(c.name)}</span><span class="mail-tag placement">${c.progress != null ? `${Math.round(c.progress)}%` : "Active"}</span></div><div class="mail-sum">${escHtml(c.code || "Enrolled course")} • Click for Modules &amp; Videos</div></div>`).join("");
+      box.innerHTML = dHtml + cHtml;
+    }
+
+    async function refreshMoodleData() {
+      if (!savedStatus.lms) { renderMoodleData({ deadlines: [], courses: [] }); return; }
+      try { const out = await (await fetch("/api/moodle/data")).json(); if (out.ok && out.data) renderMoodleData(out.data); } catch {}
+    }
+
+    async function syncMoodle() {
+      if (!savedStatus.lms) { showToast("Connect Moodle LMS first.", false); openVaultForService("lms"); return; }
+      const btn = document.getElementById("moodle-sync-btn"); btn.disabled = true; btn.textContent = "Syncing...";
+      showToast("Syncing Moodle deadlines & courses...", true);
+      try {
+        const out = await (await fetch("/api/moodle/sync", { method: "POST" })).json();
+        if (out.auth_error) showAuthErrorModal({ lms: out.message });
+        else if (out.needs_creds) { showToast(out.message, false); openVaultForService("lms"); }
+        else showToast(out.message || "Moodle synced.", out.ok);
+        if (out.data) renderMoodleData(out.data);
+        if (out.calendar) { calData = out.calendar; renderCalendar(); }
+      } catch { showToast("Moodle sync failed.", false); } finally { btn.disabled = false; btn.textContent = "Sync"; }
+    }
+    renderMoodleData(moodleCache);
+
+    // ---------------- College Mail ----------------
+
+    let mailDayView = "today", activeMailItem = null, mailLoginPollTimer = null;
+    const getVisibleMailItems = () => (!mailCache || !savedStatus.mail) ? [] : (mailDayView === "yesterday" ? (mailCache.yesterday_items || []) : (mailCache.today_items || mailCache.items || []));
+    function setMailDay(day) { mailDayView = day === "yesterday" ? "yesterday" : "today"; renderMailSummary(mailCache); }
+    function startMailLoginPolling() {
+      clearInterval(mailLoginPollTimer);
+      mailLoginPollTimer = setInterval(async () => {
+        try {
+          const d = await (await fetch("/api/mail/data")).json();
+          if (d.ok && d.data && d.data.last_synced) { clearInterval(mailLoginPollTimer); renderMailSummary(d.data); showToast(`Mail connected • ${d.data.today_count} emails today`, true); }
+        } catch {}
+      }, 2200);
+    }
+
+    async function openMail(view = "inbox", extra = {}) {
+      if (!savedStatus.mail) { showToast("Connect College Mail first.", false); openVaultForService("mail"); return; }
+      const data = await (await fetch("/api/mail/open", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ view, ...extra }) })).json();
+      if (data.needs_creds) openVaultForService("mail");
+      showToast(data.message, data.ok);
+    }
+    function openMailItem(i) { const it = getVisibleMailItems()[i]; if (it) openMailModal(it); else openMail("inbox"); }
+    function openMailLink(i) { const l = ((activeMailItem && activeMailItem.links) || [])[i]; if (l && l.url) openLms(l.url); }
+
+    async function openMailModal(it) {
+      activeMailItem = it;
+      const tagEl = document.getElementById("mm-tag");
+      tagEl.textContent = it.tag || "Circular"; tagEl.className = `mail-tag ${(it.tag || "general").toLowerCase()}`;
+      document.getElementById("mm-time").textContent = `${it.date_str || ""} • ${it.time_str || ""}`;
+      document.getElementById("mm-subject").textContent = it.subject || "(No Subject)";
+      document.getElementById("mm-sender").textContent = it.sender_email ? `${it.sender} <${it.sender_email}>` : (it.sender || "");
+      document.getElementById("mm-summary").innerHTML = `<b>Summary:</b> ${escHtml(it.summary || "")}`;
+      document.getElementById("mm-body").textContent = it.body_loaded ? (it.body_text || it.snippet || "(Empty)") : `${it.snippet || ""}\n\n⏳ Loading full email...`;
+      document.getElementById("mm-cal-btn").textContent = it.detected_date ? `+ Cal (${it.detected_date})` : "+ Calendar";
+      renderMailModalExtras();
+      document.getElementById("mail-modal-backdrop").classList.add("open");
+
+      if (!it.body_loaded && it.uid) {
+        try {
+          const out = await (await fetch("/api/mail/body", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ uid: it.uid, legacy_id: it.legacy_id || "", subject: it.subject || "" }) })).json();
+          if (out.auth_error) { closeMailModal(); showAuthErrorModal({ mail: out.message }); return; }
+          if (out.ok && out.item && activeMailItem && activeMailItem.uid === it.uid) {
+            activeMailItem = out.item;
+            document.getElementById("mm-summary").innerHTML = `<b>Summary:</b> ${escHtml(out.item.summary || "")}`;
+            document.getElementById("mm-body").textContent = out.item.body_text || out.item.snippet || "(Empty)";
+            document.getElementById("mm-cal-btn").textContent = out.item.detected_date ? `+ Cal (${out.item.detected_date})` : "+ Calendar";
+            renderMailModalExtras();
+            if (out.data) renderMailSummary(out.data);
+          } else if (!out.ok && activeMailItem && activeMailItem.uid === it.uid) {
+            document.getElementById("mm-body").textContent = `${it.snippet || ""}\n\n(${out.message || "Click Go to Mail ↗."})`;
+          }
+        } catch {}
+      }
+    }
+
+    function renderMailModalExtras() {
+      const linksEl = document.getElementById("mm-links"), links = (activeMailItem && activeMailItem.links) || [];
+      linksEl.innerHTML = links.map((l, i) => `<button type="button" class="${l.kind === "form" || l.kind === "meet" ? "mini-btn accent-btn" : "mini-btn"}" onclick="openMailLink(${i})">${escHtml(l.label)} ↗</button>`).join("");
+      linksEl.style.display = links.length ? "flex" : "none";
+      const attEl = document.getElementById("mm-attachments"), atts = (activeMailItem && activeMailItem.attachments) || [];
+      attEl.innerHTML = atts.map((a, i) => `<button type="button" class="mini-btn" onclick="openMailAttachmentLink(${i})">📎 ${escHtml(a.filename || "Attachment")} ↗</button>`).join("");
+      attEl.style.display = atts.length ? "flex" : "none";
+    }
+    function openMailAttachmentLink(i) { const a = ((activeMailItem && activeMailItem.attachments) || [])[i]; if (a && a.url) openLms(a.url); else goToActiveMailInGmail(); }
+    function closeMailModal() { document.getElementById("mail-modal-backdrop").classList.remove("open"); activeMailItem = null; }
+    function goToActiveMailInGmail() {
+      if (!activeMailItem) return;
+      if (activeMailItem.legacy_id) openMail("thread", { legacy_id: activeMailItem.legacy_id });
+      else if (activeMailItem.subject) openMail("search", { query: activeMailItem.subject });
+      else openMail("inbox");
+    }
+    async function addActiveMailToCalendar() {
+      if (!activeMailItem) return;
+      const out = await (await fetch("/api/calendar/events", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ date: activeMailItem.detected_date || activeMailItem.date_str || todayYMD(), title: activeMailItem.subject.slice(0, 75), type: activeMailItem.tag === "Exam" ? "exam" : (activeMailItem.tag === "Deadline" ? "submission" : "note") }) })).json();
+      showToast(out.message || "Added to calendar.", out.ok);
+      if (out.ok && out.data) { calData = out.data; renderCalendar(); }
+    }
+
+    function renderMailSummary(cache) {
+      mailCache = cache || { today_items: [], yesterday_items: [], unread_count: 0 };
+      const box = document.getElementById("mail-digest-box"), badge = document.getElementById("mail-card-badge"), dot = document.getElementById("mail-card-dot");
+      const tabT = document.getElementById("mail-tab-today"), tabY = document.getElementById("mail-tab-yesterday"), stamp = document.getElementById("mail-sync-stamp");
+      if (!savedStatus.mail) {
+        tabT.textContent = "Today (0)"; tabY.textContent = "Yesterday (0)"; stamp.textContent = "Mail Agent";
+        badge.textContent = "Not Set Up"; dot.style.background = "#71717a";
+        box.innerHTML = `<div class="connect-cta-box"><span class="connect-cta-text">Connect College Mail to summarize campus circulars.</span><button type="button" class="mini-btn accent-btn" onclick="openVaultForService('mail')">Connect Account</button></div>`;
+        return;
+      }
+      const tList = mailCache.today_items || mailCache.items || [], yList = mailCache.yesterday_items || [];
+      tabT.textContent = `Today (${tList.length})`; tabT.classList.toggle("active", mailDayView === "today");
+      tabY.textContent = `Yesterday (${yList.length})`; tabY.classList.toggle("active", mailDayView === "yesterday");
+      stamp.textContent = mailCache.last_synced ? `Synced ${mailCache.last_synced}` : (mailCache.date_label || "Mail Agent");
+      if (mailCache.unread_count > 0) { badge.textContent = `${mailCache.unread_count} Unread`; dot.style.background = "#f59e0b"; }
+      else if (tList.length > 0) { badge.textContent = `${tList.length} Today`; dot.style.background = "#10b981"; }
+      else { badge.textContent = mailCache.last_synced ? "All Clear" : "Ready"; dot.style.background = "#10b981"; }
+
+      const items = getVisibleMailItems();
+      if (!items.length) {
+        box.innerHTML = `<div class="mail-empty">${mailDayView === "yesterday" ? "No emails recorded from yesterday." : (mailCache.last_synced ? "No college emails received today yet." : "Click <b>Sync</b> to fetch today's college emails.")}</div>`;
+        return;
+      }
+      box.innerHTML = items.map((it, i) => `<div class="mail-item ${it.is_unread ? "is-unread" : ""}" onclick="openMailItem(${i})"><div class="mail-item-top"><span class="mail-subj">${escHtml(it.subject)}${(it.links && it.links.some(l => l.kind === "form")) ? " 📝" : ""}${(it.attachments && it.attachments.length) ? " 📎" : ""}</span><span class="mail-tag ${(it.tag || "general").toLowerCase()}">${escHtml(it.tag)}</span></div><div class="mail-sum"><b>${escHtml(it.sender)}</b> (${escHtml(it.time_str || "")}): ${escHtml(it.summary)}</div></div>`).join("");
+    }
+
+    async function refreshMailData() {
+      if (!savedStatus.mail) { renderMailSummary({ today_items: [], yesterday_items: [], unread_count: 0 }); return; }
+      try { const out = await (await fetch("/api/mail/data")).json(); if (out.ok && out.data) renderMailSummary(out.data); } catch {}
+    }
+
+    async function syncMailSummary() {
+      if (!savedStatus.mail) { showToast("Connect College Mail first.", false); openVaultForService("mail"); return; }
+      const btn = document.getElementById("mail-sync-btn"); btn.disabled = true; btn.textContent = "Syncing...";
+      showToast("Syncing today's college emails...", true);
+      try {
+        const out = await (await fetch("/api/mail/sync", { method: "POST" })).json();
+        if (out.auth_error) showAuthErrorModal({ mail: out.message }); else showToast(out.message, out.ok);
+        if (out.data) renderMailSummary(out.data);
+        if (out.needs_login) startMailLoginPolling();
+      } catch { showToast("Mail Agent sync failed.", false); } finally { btn.disabled = false; btn.textContent = "Sync"; }
+    }
+    renderMailSummary(mailCache);
+    setInterval(() => { if (!document.hidden && savedStatus.mail) refreshMailData(); }, 60000);
+
+    // ---------------- Fast Background Sync Polling ----------------
+
+    let startupPollTimer = null, lastAutoSyncClientTs = 0, loaderDismissedForRun = false;
+
+    function applyStartupSnapshot(snap, isFinal = false) {
+      if (!snap || !snap.ok) return;
+      const steps = snap.steps || {};
+      if (welcomeLoaderActive) updateWelcomeLoaderSteps(steps);
+
+      const setBtn = (id, state) => {
+        const b = document.getElementById(id); if (!b) return;
+        if (state === "syncing") { b.disabled = true; b.textContent = "Syncing..."; }
+        else if (b.textContent === "Syncing...") { b.disabled = false; b.textContent = "Sync"; }
+      };
+      setBtn("fedena-sync-btn", steps.fedena);
+      setBtn("moodle-sync-btn", steps.moodle);
+      setBtn("mail-sync-btn", steps.mail);
+
+      if (snap.fedena) renderFedenaAttendance(snap.fedena);
+      if (snap.moodle) renderMoodleData(snap.moodle);
+      if (snap.calendar) { calData = snap.calendar; renderCalendar(); }
+      if (snap.mail) renderMailSummary(snap.mail);
+
+      if (welcomeLoaderActive && !loaderDismissedForRun && (snap.loader_ready || !snap.running)) {
+        loaderDismissedForRun = true;
+        checkWifiStatus(false);
+        const authErrors = snap.auth_errors || {};
+        const hasAuthErr = Object.keys(authErrors).length > 0;
+        document.getElementById("loader-sub").textContent = hasAuthErr ? "Some accounts need attention..." : "Ready! Opening your dashboard...";
+        setTimeout(() => {
+          closeWelcomeLoader();
+          if (hasAuthErr) showAuthErrorModal(authErrors);
+        }, 250);
+      }
+
+      if (isFinal && !snap.running) {
+        checkWifiStatus(false);
+        const authErrors = snap.auth_errors || {};
+        if (Object.keys(authErrors).length > 0) {
+          if (!document.getElementById("auth-error-modal").classList.contains("open")) showAuthErrorModal(authErrors);
+          return;
+        }
+        const doneList = ["wifi", "fedena", "moodle", "mail"].filter(k => steps[k] === "done").map(k => SERVICE_LABELS[k]);
+        if (steps.mail === "needs_login") showToast(`${doneList.length ? `Synced ${doneList.join(", ")} • ` : ""}Click Sync on College Mail once for Google verification.`, true);
+        else if (doneList.length) showToast(`Synced: ${doneList.join(", ")}`, true);
+      }
+    }
+
+    function startStartupPolling() {
+      loaderDismissedForRun = false;
+      clearInterval(startupPollTimer);
+      startupPollTimer = setInterval(async () => {
+        try {
+          const s = await (await fetch("/api/startup-sync")).json();
+          applyStartupSnapshot(s, !s.running);
+          if (!s.running) clearInterval(startupPollTimer);
+        } catch {
+          clearInterval(startupPollTimer);
+          if (welcomeLoaderActive) closeWelcomeLoader();
+        }
+      }, 250);
+    }
+
+    async function runAutoSyncOnOpen(force = false) {
+      if (!savedStatus.wifi) return;
+      const now = Date.now();
+      if (!force && (now - lastAutoSyncClientTs < 120000)) return;
+      lastAutoSyncClientTs = now;
+      try {
+        const snap = await (await fetch("/api/startup-sync", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ force }) })).json();
+        applyStartupSnapshot(snap, false);
+        if (snap.running) startStartupPolling();
+      } catch {}
+    }
+
+    if (!needsSetup && savedStatus.wifi) setTimeout(() => runAutoSyncOnOpen(false), 200);
+    window.addEventListener("focus", () => {
+      if (needsSetup || !savedStatus.wifi) return;
+      checkWifiStatus(false); refreshFedenaData(); refreshMoodleData(); refreshMailData(); runAutoSyncOnOpen(false);
+    });
+
+    // ---------------- Academic Calendar ----------------
+
+    const toYMD = (y, m, d) => `${y}-${String(m + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    const todayYMD = () => { const n = new Date(); return toYMD(n.getFullYear(), n.getMonth(), n.getDate()); };
+    const parseYMD = (s) => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
+    const nowInit = new Date();
+    let viewYear = nowInit.getFullYear(), viewMonth = nowInit.getMonth();
+
+    function shiftMonth(d) { viewMonth += d; if (viewMonth < 0) { viewMonth = 11; viewYear--; } if (viewMonth > 11) { viewMonth = 0; viewYear++; } renderCalendar(); }
+    function goToday() { const n = new Date(); viewYear = n.getFullYear(); viewMonth = n.getMonth(); renderCalendar(); }
+    function inspectDay(ymd) {
+      const evs = ((calData && calData.events) || []).filter(e => e.date === ymd);
+      if (evs.length) showToast(`${ymd}: ${evs.map(e => e.due_time ? `${e.title} (${e.due_time})` : e.title).join(" • ")}`, !evs.some(e => e.type === "submission"));
+    }
+    function openUpcomingItem(i) {
+      const ev = ((calData && calData.upcoming) || [])[i]; if (!ev) return;
+      if (ev.url) { openLms(ev.url); return; }
+      const dt = parseYMD(ev.date); viewYear = dt.getFullYear(); viewMonth = dt.getMonth(); renderCalendar(); showToast(`${ev.date}: ${ev.title}`, true);
+    }
+
+    function renderCalendar() {
+      const monthDt = new Date(viewYear, viewMonth, 1);
+      document.getElementById("cal-month-label").textContent = monthDt.toLocaleDateString([], { month: "long", year: "numeric" });
+      const byDate = {};
+      ((calData && calData.events) || []).forEach(e => { (byDate[e.date] = byDate[e.date] || []).push(e); });
+      const firstW = monthDt.getDay(), daysM = new Date(viewYear, viewMonth + 1, 0).getDate(), prevD = new Date(viewYear, viewMonth, 0).getDate(), todayStr = todayYMD(), cells = [];
+      for (let i = firstW - 1; i >= 0; i--) { const pm = viewMonth === 0 ? 11 : viewMonth - 1, py = viewMonth === 0 ? viewYear - 1 : viewYear; cells.push({ ymd: toYMD(py, pm, prevD - i), day: prevD - i, other: true }); }
+      for (let d = 1; d <= daysM; d++) cells.push({ ymd: toYMD(viewYear, viewMonth, d), day: d, other: false });
+      const trail = (7 - (cells.length % 7)) % 7;
+      for (let d = 1; d <= trail; d++) { const nm = viewMonth === 11 ? 0 : viewMonth + 1, ny = viewMonth === 11 ? viewYear + 1 : viewYear; cells.push({ ymd: toYMD(ny, nm, d), day: d, other: true }); }
+
+      document.getElementById("cal-grid").innerHTML = cells.map(c => {
+        const evs = byDate[c.ymd] || [], cls = ["cal-day"];
+        if (c.other) cls.push("other-month"); if (c.ymd === todayStr) cls.push("today"); if (evs.some(e => e.type === "submission")) cls.push("has-submission");
+        const types = [...new Set(evs.map(e => e.type))].slice(0, 3);
+        return `<button type="button" class="${cls.join(" ")}" title="${escHtml(evs.map(e => e.title).join(" | "))}" onclick="inspectDay('${c.ymd}')">${c.day}${types.length ? `<span class="cal-dots">${types.map(t => `<span class="cal-dot ${t}"></span>`).join("")}</span>` : ""}</button>`;
+      }).join("");
+
+      const upBox = document.getElementById("cal-upcoming-list"), up = (calData && calData.upcoming) || [];
+      upBox.innerHTML = up.length ? up.map((e, i) => `<div class="mail-item" onclick="openUpcomingItem(${i})"><div class="mail-item-top"><span class="mail-subj">${escHtml(e.title)}</span><span class="mail-tag ${e.type === "submission" ? "submission" : (e.type === "exam" ? "exam" : (e.type === "milestone" ? "placement" : ""))}">${e.days_left === 0 ? "Today" : (e.days_left === 1 ? "Tomorrow" : `In ${e.days_left}d`)}</span></div><div class="mail-sum">${escHtml(e.date)}${e.due_time ? ` • Due ${escHtml(e.due_time)}` : ""} • ${escHtml(String(e.type || "").toUpperCase())}</div></div>`).join("") : `<div class="mail-empty">No upcoming academic events or Moodle submissions.</div>`;
+    }
+    renderCalendar();
+
+    // ---------------- Selective Vault Save & Wipe ----------------
+
+    async function saveCreds() {
+      const services = ["wifi", "fedena", "lms", "mail"], body = {};
+      let firstError = "";
+      document.querySelectorAll("#vault-details input").forEach(el => el.classList.remove("input-error"));
+
+      body.full_name = document.getElementById("vault_full_name").value.trim();
+
+      const wu = document.getElementById("wifi_user").value.trim(), wp = document.getElementById("wifi_pass").value;
+      const willHaveWifi = savedStatus.wifi || (wu && wp);
+      const otherTouched = ["fedena", "lms", "mail"].some(s => document.getElementById(`${s}_user`).value.trim() || document.getElementById(`${s}_pass`).value);
+
+      if (otherTouched && !willHaveWifi) {
+        document.getElementById(wu ? "wifi_pass" : "wifi_user").classList.add("input-error");
+        showToast("Connect Rajagiri Wi-Fi first before saving other services.", false);
+        return;
+      }
+
+      for (const s of services) {
+        const uEl = document.getElementById(`${s}_user`), pEl = document.getElementById(`${s}_pass`);
+        const u = uEl.value.trim(), p = pEl.value;
+        if (!u && !p) { body[`${s}_user`] = ""; body[`${s}_pass`] = ""; continue; }
+        if (s === "mail" && u && !/^[^\s@]+@rajagiri\.edu$/i.test(u)) { uEl.classList.add("input-error"); if (!firstError) firstError = "College Mail must end with @rajagiri.edu"; }
+        if (p && !u) { uEl.classList.add("input-error"); if (!firstError) firstError = `Enter username for ${SERVICE_LABELS[s]}`; }
+        if (u && !p && !savedStatus[s]) { pEl.classList.add("input-error"); if (!firstError) firstError = `Enter password for ${SERVICE_LABELS[s]}`; }
+        body[`${s}_user`] = u; body[`${s}_pass`] = p;
+      }
+      if (firstError) { showToast(firstError, false); return; }
+
+      const btn = document.getElementById("vault-save-btn"); btn.disabled = true; btn.textContent = "Saving...";
+      try {
+        const res = await fetch("/api/save", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
+        const data = await res.json();
+        if (!res.ok || data.ok === false) {
+          if (data.field) { const bad = document.getElementById(data.field); if (bad) bad.classList.add("input-error"); }
+          showToast(data.message || "Could not save changes.", false);
+          return;
+        }
+        updateGreeting(data.student_name);
+        if (data.mail_email) document.getElementById("mail-card-email").textContent = data.mail_email;
+        if (data.saved) {
+          savedStatus = data.saved;
+          needsSetup = !savedStatus.wifi;
+          updateSetupProgressPill();
+          services.forEach(s => {
+            const badge = document.getElementById(`saved_${s}`), pIn = document.getElementById(`${s}_pass`);
+            if (badge) badge.classList.toggle("visible", !!savedStatus[s]);
+            if (pIn && savedStatus[s]) resetPassInput(pIn, "•••••••• (Leave blank to keep)");
+          });
+        }
+        checkWifiStatus(false); renderFedenaAttendance(fedenaCache); renderMoodleData(moodleCache); renderMailSummary(mailCache);
+
+        if (data.started_sync && data.startup) {
+          openWelcomeLoader(studentName, data.startup);
+          applyStartupSnapshot(data.startup, false);
+          startStartupPolling();
+        } else {
+          showToast(data.message || "Saved!", true);
+        }
+      } catch { showToast("Could not save changes.", false); } finally { btn.disabled = false; btn.textContent = "Save Changes"; }
+    }
+
+    function openWipeModal() { document.getElementById("confirm-wipe-modal").classList.add("open"); }
+    function closeWipeModal() { document.getElementById("confirm-wipe-modal").classList.remove("open"); }
+
+    async function confirmWipeVault() {
+      const btn = document.getElementById("confirm-wipe-btn"); btn.disabled = true; btn.textContent = "Clearing...";
+      try {
+        const data = await (await fetch("/api/vault/wipe", { method: "POST" })).json();
+        closeWipeModal(); showToast(data.message || "Vault cleared.", data.ok);
+        if (data.ok) {
+          clearInterval(startupPollTimer); clearInterval(mailLoginPollTimer);
+          savedStatus = { wifi: false, fedena: false, lms: false, mail: false };
+          needsSetup = true;
+          updateGreeting("");
+          updateSetupProgressPill();
+          document.getElementById("vault_full_name").value = "";
+          document.getElementById("mail-card-email").textContent = "username@rajagiri.edu";
+          ["fedena-sync-btn", "moodle-sync-btn", "mail-sync-btn"].forEach(id => { const b = document.getElementById(id); if (b) { b.disabled = false; b.textContent = "Sync"; } });
+          renderUnconfiguredWifi();
+          renderFedenaAttendance({ overall: { status: "empty", pct: null, margin_text: "" }, subjects: [] });
+          renderMoodleData({ deadlines: [], courses: [] });
+          renderMailSummary({ today_items: [], yesterday_items: [], unread_count: 0 });
+          if (data.calendar) { calData = data.calendar; renderCalendar(); }
+          const ph = { wifi: "Wi-Fi Password", fedena: "Fedena Password", lms: "LMS Password", mail: "College Mail Password" };
+          ["wifi", "fedena", "lms", "mail"].forEach(s => {
+            document.getElementById(`${s}_user`).value = "";
+            resetPassInput(document.getElementById(`${s}_pass`), ph[s]);
+            document.getElementById(`saved_${s}`).classList.remove("visible");
+          });
+          openSetupOverlay();
+        }
+      } catch { showToast("Could not clear vault.", false); } finally { btn.disabled = false; btn.textContent = "Clear Vault"; }
+    }
+
+    async function openFedena() {
+      if (!savedStatus.fedena) { showToast("Connect Fedena ERP first.", false); openVaultForService("fedena"); return; }
+      const data = await (await fetch("/api/fedena/open", { method: "POST" })).json();
+      if (data.needs_creds) openVaultForService("fedena");
+      showToast(data.message, data.ok);
+    }
+
+    async function openLms(url = "") {
+      if (!savedStatus.lms && (!url || url.startsWith("https://lms.rajagiri.edu"))) { showToast("Connect Moodle LMS first.", false); openVaultForService("lms"); return; }
+      const data = await (await fetch("/api/lms/open", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ url }) })).json();
+      if (data.needs_creds) openVaultForService("lms");
+      showToast(data.message, data.ok);
+    }
+
+    async function launchAll() {
+      if (!savedStatus.wifi) { showToast("Connect Rajagiri Wi-Fi first.", false); openSetupOverlay(); return; }
+      showToast("Launching campus workspace...", true);
+      if (currentWifiState !== "connected") { await connectWifi(); await new Promise(r => setTimeout(r, 700)); }
+      if (savedStatus.fedena) { await openFedena(); await new Promise(r => setTimeout(r, 300)); }
+      if (savedStatus.lms) { await openLms(); await new Promise(r => setTimeout(r, 300)); }
+      if (savedStatus.mail) await openMail("inbox");
+    }
+  </script>
+</body>
+</html>

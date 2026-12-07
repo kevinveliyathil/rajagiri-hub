@@ -1,0 +1,26 @@
+﻿# Virtual environment & Python cache
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Local databases, caches & logs
+*.db
+*.sqlite
+*.sqlite3
+*cache*.json
+*debug*.json
+runtime.json
+error.log
+*.log
+
+# IDE & OS files
+.idea/
+.vscode/
+*.lnk
+.DS_Store
+Thumbs.db
+
+.webview_cache/
+webview/
