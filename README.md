@@ -1,3 +1,5 @@
+
+
 # Rajagiri Hub
 
 An all-in-one, local-first Windows desktop application built for students at Rajagiri College of Social Sciences. It brings campus Wi-Fi management, Fedena attendance, Moodle LMS resources, College Mail, and the Academic Calendar into a single dark-glass desktop window—with credentials encrypted locally via Windows DPAPI.
