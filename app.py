@@ -1,3 +1,4 @@
+import ctypes
 import glob
 import hmac
 import json
@@ -7,6 +8,7 @@ import secrets
 import socket
 import ssl
 import sys
+import time
 import urllib.request
 
 BG_MODE = "--background" in sys.argv
@@ -15,9 +17,24 @@ _DATA_DIR = os.path.join(
     "RajagiriHub",
 )
 _RUNTIME_FILE = os.path.join(_DATA_DIR, "runtime.json")
+_INSTANCE_MUTEX = None
 
 
-def _call_running_instance(endpoint, timeout=0.45):
+def _acquire_single_instance_mutex():
+    """Prevents two instances from colliding over Edge WebView2 cache during Windows boot."""
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        k32.GetLastError.restype = ctypes.c_uint32
+        handle = k32.CreateMutexW(None, False, "Local\\RajagiriHubSingleInstanceMutex")
+        already_running = (k32.GetLastError() == 183)
+        return handle, already_running
+    except Exception:
+        return None, False
+
+
+def _call_running_instance(endpoint, timeout=0.35):
     port, token = 18421, ""
     try:
         with open(_RUNTIME_FILE, "r", encoding="utf-8") as f:
@@ -25,7 +42,7 @@ def _call_running_instance(endpoint, timeout=0.45):
         port = int(rt.get("port") or 18421)
         token = str(rt.get("token") or "")
     except Exception:
-        pass
+        return False
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}{endpoint}",
         headers={"X-Hub-Token": token},
@@ -34,6 +51,7 @@ def _call_running_instance(endpoint, timeout=0.45):
         return r.status == 200
 
 
+# Fast wake/quit path BEFORE importing Flask or WebView2
 if __name__ == "__main__":
     if "--quit" in sys.argv:
         try:
@@ -41,12 +59,19 @@ if __name__ == "__main__":
         except Exception:
             pass
         sys.exit(0)
-    if not BG_MODE:
-        try:
-            if _call_running_instance("/api/wake", timeout=0.35):
-                sys.exit(0)
-        except Exception:
-            pass
+
+    _INSTANCE_MUTEX, _already = _acquire_single_instance_mutex()
+    if _already:
+        if BG_MODE:
+            sys.exit(0)
+        for _ in range(16):
+            try:
+                if _call_running_instance("/api/wake", timeout=0.35):
+                    sys.exit(0)
+            except Exception:
+                pass
+            time.sleep(0.2)
+        sys.exit(0)
 
 os.environ.setdefault(
     "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
@@ -57,7 +82,6 @@ os.environ.setdefault(
 
 from datetime import datetime
 import threading
-import time
 import traceback
 import webbrowser
 from urllib.parse import quote
@@ -79,6 +103,7 @@ from database import (
 from wifi_engine import (
     CAMPUS_SSIDS,
     canonical_ssid,
+    is_campus_ssid,
     connect_best_wifi,
     disconnect_wifi,
     check_wifi_status,
@@ -175,7 +200,7 @@ wifi_session = {
     "last_switch_ts": 0.0, "switching": False, "manual_disconnect": False,
 }
 wifi_status_cache = {
-    "state": "unconfigured", "label": "Not Set Up", "on_campus": False,
+    "state": "checking", "label": "Checking Wi-Fi...", "on_campus": False,
     "network_name": "--", "connected_ssid": "", "signal": "",
     "ping_ms": None, "portal_host": "172.16.0.20:8090", "updated_at": 0.0,
 }
@@ -220,8 +245,7 @@ def _is_2fa_challenge(msg):
     return any(k in low for k in _2FA_KEYWORDS)
 
 
-def _fast_tls_reachable(host="fedena.rajagiri.edu", timeout=0.65):
-    """~60ms check proving we are online past any captive portal without spawning netsh/ping."""
+def _fast_tls_reachable(host="fedena.rajagiri.edu", timeout=0.55):
     try:
         ctx = ssl.create_default_context()
         with socket.create_connection((host, 443), timeout=timeout) as sock:
@@ -288,7 +312,7 @@ def _unconfigured_wifi_status(settings=None):
         "network_name": "--", "connected_ssid": "", "signal": "", "ping_ms": None,
         "portal_host": "172.16.0.20:8090", "uptime_sec": 0,
         "settings": settings if settings is not None else _clean_settings(),
-        "last_speed_mbps": None, "last_switch_note": "Enter Wi-Fi credentials to connect.",
+        "last_speed_mbps": None, "last_switch_note": "Enter Wi-Fi credentials in Credentials Vault to connect.",
         "switching": False, "manual_disconnect": False, "configured": False,
     }
 
@@ -346,6 +370,26 @@ def _calendar_with_moodle(moodle_data=None, saved=None):
         return get_calendar_payload()
 
 
+def _is_non_campus_wifi_active(status):
+    cur = (status or {}).get("connected_ssid", "").strip()
+    return bool(cur) and not bool((status or {}).get("on_campus")) and not is_campus_ssid(cur)
+
+
+def _is_adapter_busy(status):
+    return (status or {}).get("adapter_state", "") in ("associating", "authenticating", "discovering")
+
+
+def _resolve_target_ssid(status, preferred):
+    """Always respects the user's locked SSID; only falls back to current campus SSID in Auto mode."""
+    pref = canonical_ssid(preferred or "Auto")
+    if pref in CAMPUS_SSIDS:
+        return pref
+    cur = canonical_ssid((status or {}).get("connected_ssid", ""))
+    if cur in CAMPUS_SSIDS:
+        return cur
+    return "Auto"
+
+
 def _sync_session_timer(status):
     with wifi_lock:
         if status["state"] == "connected":
@@ -365,13 +409,15 @@ def _refresh_wifi_cache(force=False):
         if not force:
             with wifi_lock:
                 age = time.time() - wifi_status_cache.get("updated_at", 0.0)
-                if age < 6.0 and wifi_status_cache.get("updated_at", 0.0) > 0:
+                if age < 8.0 and wifi_status_cache.get("updated_at", 0.0) > 0:
                     return dict(wifi_status_cache)
         preferred = canonical_ssid(get_setting("campus_ssid", "Auto"))
         status = check_wifi_status(preferred_label=preferred)
         with wifi_lock:
             wifi_status_cache.update(status)
             wifi_status_cache["updated_at"] = time.time()
+            if status.get("state") == "connected" and "Enter Wi-Fi credentials" in wifi_session.get("last_switch_note", ""):
+                wifi_session["last_switch_note"] = ""
         _sync_session_timer(status)
         return dict(status)
 
@@ -399,7 +445,9 @@ def _connect_wifi_serialized(target_ssid=None, force_switch=False, cred_override
         cred = cred_override if cred_override is not None else _active_wifi_cred()
         if not cred.get("username") or not cred.get("password"):
             return False, "Save Rajagiri Wi-Fi credentials first.", ""
-        target = target_ssid or _clean_settings()["campus_ssid"]
+        target = canonical_ssid(target_ssid or _clean_settings()["campus_ssid"])
+        if target not in ALLOWED_SSID_PREFS:
+            target = "Auto"
         ok, msg, active_net = connect_best_wifi(
             cred["username"], cred["password"], target_ssid=target, force_switch=force_switch,
         )
@@ -411,22 +459,36 @@ def _connect_wifi_serialized(target_ssid=None, force_switch=False, cred_override
 
 
 def wifi_watchdog_worker():
-    time.sleep(1.0)
+    """Waits for Windows Wi-Fi & UI to settle after boot; never hijacks home/hotspot Wi-Fi."""
+    time.sleep(4.0)
     try:
         if _clean_saved_status().get("wifi"):
             settings = _clean_settings()
+            preferred = settings["campus_ssid"]
             status = _refresh_wifi_cache(force=True)
-            if settings["auto_connect"] and not wifi_session["manual_disconnect"]:
-                should_connect = status["state"] == "login_needed" or (status["state"] == "offline" and bool(get_campus_signal_map()))
-                if should_connect:
-                    _connect_wifi_serialized(target_ssid=settings["campus_ssid"])
+            already_online = (status["state"] == "connected") or _fast_tls_reachable(timeout=0.55)
+            if (
+                not already_online
+                and settings["auto_connect"]
+                and not wifi_session["manual_disconnect"]
+                and not _is_non_campus_wifi_active(status)
+                and not _is_adapter_busy(status)
+            ):
+                if status["state"] == "login_needed":
+                    target = _resolve_target_ssid(status, preferred)
+                    force_sw = (preferred in CAMPUS_SSIDS and canonical_ssid(status.get("connected_ssid", "")) != preferred)
+                    _connect_wifi_serialized(target_ssid=target, force_switch=force_sw)
+                elif status["state"] == "offline" and not status.get("connected_ssid"):
+                    # Only auto-join from fully disconnected state if campus AP is visible
+                    if get_campus_signal_map():
+                        _connect_wifi_serialized(target_ssid=preferred, force_switch=(preferred in CAMPUS_SSIDS))
     except Exception:
         pass
 
     last_speed_check = time.time()
     last_keepalive = time.time()
     while True:
-        time.sleep(20)
+        time.sleep(25)
         try:
             if not _clean_saved_status().get("wifi") or wifi_session["manual_disconnect"]:
                 continue
@@ -434,6 +496,9 @@ def wifi_watchdog_worker():
             preferred = settings["campus_ssid"]
             status = _refresh_wifi_cache(force=True)
             now = time.time()
+
+            if _is_non_campus_wifi_active(status) or _is_adapter_busy(status):
+                continue
 
             if settings["keep_alive"] and (now - last_keepalive >= 55):
                 last_keepalive = now
@@ -443,14 +508,19 @@ def wifi_watchdog_worker():
                 if status["state"] == "connected" and status["on_campus"]:
                     if not send_portal_keepalive(cred["username"], status.get("connected_ssid", "")):
                         fresh = _refresh_wifi_cache(force=True)
-                        if fresh["state"] == "login_needed":
-                            _connect_wifi_serialized(target_ssid=fresh.get("connected_ssid") or preferred)
+                        if fresh["state"] == "login_needed" and not _is_non_campus_wifi_active(fresh):
+                            target = _resolve_target_ssid(fresh, preferred)
+                            force_sw = (preferred in CAMPUS_SSIDS and canonical_ssid(fresh.get("connected_ssid", "")) != preferred)
+                            _connect_wifi_serialized(target_ssid=target, force_switch=force_sw)
                 elif status["state"] == "login_needed":
-                    _connect_wifi_serialized(target_ssid=status.get("connected_ssid") or preferred)
+                    target = _resolve_target_ssid(status, preferred)
+                    force_sw = (preferred in CAMPUS_SSIDS and canonical_ssid(status.get("connected_ssid", "")) != preferred)
+                    _connect_wifi_serialized(target_ssid=target, force_switch=force_sw)
 
-            if settings["auto_switch"] and preferred == "Auto" and (now - last_speed_check >= 180):
+            # Gentle Auto-Switch: only when set to Auto, on campus, connected, at most every 10 minutes
+            if settings["auto_switch"] and preferred == "Auto" and (now - last_speed_check >= 600):
                 last_speed_check = now
-                if now - wifi_session["last_switch_ts"] < 300 or not status["on_campus"]:
+                if now - wifi_session["last_switch_ts"] < 600 or not status["on_campus"] or status["state"] != "connected":
                     continue
                 if not switch_lock.acquire(blocking=False):
                     continue
@@ -540,7 +610,6 @@ def _reset_mail_agent_session(clear_cache_file=False, force_logout=False):
 
 
 def _get_gmail_active_email_js():
-    """Extracts the currently signed-in email address from Gmail's DOM to prevent cross-account leaks."""
     return r"""
     (function() {
         const re = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/;
@@ -553,8 +622,20 @@ def _get_gmail_active_email_js():
             if (m) return m[1].toLowerCase();
         }
         return "";
-    })();
+    })()
     """
+
+
+def _build_gmail_state_and_email_js():
+    st_expr = build_gmail_state_js().strip().rstrip(";")
+    em_expr = _get_gmail_active_email_js().strip().rstrip(";")
+    return (
+        "(function(){try{"
+        f"const s=({st_expr});"
+        f"const e=({em_expr});"
+        "return JSON.stringify({state:s,email:e});"
+        "}catch(err){return '';}})();"
+    )
 
 
 def _build_gmail_login_js(email_addr, password):
@@ -575,7 +656,7 @@ def _build_gmail_login_js(email_addr, password):
         if (pass && isVis(p) && !window.__hubGmailPassSent) {{
             window.__hubGmailPassSent = true; setVal(p, pass);
             const b = document.querySelector('#passwordNext button, #passwordNext');
-            if (b) setTimeout(() => b.click(), 150);
+            if (b) setTimeout(() => b.click(), 140);
             return "pass_submitted";
         }}
 
@@ -583,11 +664,10 @@ def _build_gmail_login_js(email_addr, password):
         if (email && isVis(u) && !window.__hubGmailEmailSent) {{
             window.__hubGmailEmailSent = true; setVal(u, email);
             const b = document.querySelector('#identifierNext button, #identifierNext');
-            if (b) setTimeout(() => b.click(), 150);
+            if (b) setTimeout(() => b.click(), 140);
             return "email_submitted";
         }}
 
-        // If Google shows the Account Chooser list, click the matching student email or "Use another account"
         if (email && !window.__hubGmailChooserClicked) {{
             const items = document.querySelectorAll('[data-identifier], li[role="link"]');
             for (const it of items) {{
@@ -628,7 +708,6 @@ def _check_gmail_auth_error_js():
 
 
 def _check_gmail_2fa_js():
-    """Returns True when Google is waiting on phone approval, OTP, Authenticator, or Passkey 2FA."""
     return r"""
     (function() {
         const href = (window.location.href || "").toLowerCase();
@@ -663,7 +742,6 @@ def _is_gmail_loading_js():
 
 
 def _ensure_mail_agent_window(allow_popup=False, cred_override=None):
-    """Guarantees the signed-in Gmail matches the Vault email, and pops open automatically for 2FA phone approval."""
     win = _mail_agent_state["win"]
     is_fresh = False
     cred = cred_override if cred_override is not None else get_cred("mail")
@@ -684,7 +762,7 @@ def _ensure_mail_agent_window(allow_popup=False, cred_override=None):
         _mail_agent_state["win"] = win
         win.events.closed += lambda: _mail_agent_state.__setitem__("win", None)
         win.events.loaded += lambda: loaded_evt.set()
-        loaded_evt.wait(timeout=2.0)
+        loaded_evt.wait(timeout=1.5)
     elif force_logout:
         try:
             win.load_url(start_url)
@@ -692,13 +770,12 @@ def _ensure_mail_agent_window(allow_popup=False, cred_override=None):
             pass
 
     state = {"status": "loading", "href": ""}
-    state_js = build_gmail_state_js()
-    active_email_js = _get_gmail_active_email_js()
+    state_and_email_js = _build_gmail_state_and_email_js()
     err_js = _check_gmail_auth_error_js()
     tfa_js = _check_gmail_2fa_js()
     login_js = _build_gmail_login_js(mail_u, mail_p) if (mail_u or mail_p) else ""
 
-    deadline = time.time() + (12.0 if (is_fresh or force_logout) else 5.0)
+    deadline = time.time() + (12.0 if (is_fresh or force_logout) else 4.5)
     login_detected_at = 0.0
     redirected_landing = False
     switched_account = False
@@ -720,7 +797,7 @@ def _ensure_mail_agent_window(allow_popup=False, cred_override=None):
                     win.load_url(_get_mail_login_url(email_override=mail_u))
                 except Exception:
                     pass
-                time.sleep(0.45)
+                time.sleep(0.4)
                 continue
 
             if login_detected_at == 0.0:
@@ -735,7 +812,6 @@ def _ensure_mail_agent_window(allow_popup=False, cred_override=None):
                 except Exception:
                     pass
 
-                # Detect Google 2FA / Phone prompt immediately -> pop up window so student can approve on phone
                 try:
                     if win.evaluate_js(tfa_js):
                         state = {"status": "needs_2fa", "href": cur_url}
@@ -749,24 +825,20 @@ def _ensure_mail_agent_window(allow_popup=False, cred_override=None):
                     except Exception:
                         pass
 
-            if time.time() - login_detected_at >= (5.5 if login_js else 0.5):
+            if time.time() - login_detected_at >= (5.0 if login_js else 0.5):
                 state = {"status": "login", "href": cur_url}
                 break
-            time.sleep(0.25)
+            time.sleep(0.22)
             continue
 
         try:
-            raw = win.evaluate_js(state_js)
+            raw = win.evaluate_js(state_and_email_js)
             if raw:
-                st = json.loads(raw) if isinstance(raw, str) else raw
+                bundle = json.loads(raw) if isinstance(raw, str) else raw
+                st_raw = bundle.get("state")
+                st = json.loads(st_raw) if isinstance(st_raw, str) else (st_raw or {})
                 if st.get("status") == "ready":
-                    # Verify that the signed-in Gmail belongs to the saved student email (not a previous user!)
-                    active_addr = ""
-                    try:
-                        active_addr = (win.evaluate_js(active_email_js) or "").strip().lower()
-                    except Exception:
-                        pass
-
+                    active_addr = (bundle.get("email") or "").strip().lower()
                     if mail_u and active_addr and active_addr != mail_u:
                         if not switched_account:
                             switched_account = True
@@ -778,22 +850,20 @@ def _ensure_mail_agent_window(allow_popup=False, cred_override=None):
                                 pass
                             login_detected_at = 0.0
                             deadline = time.time() + 14.0
-                            time.sleep(0.6)
+                            time.sleep(0.5)
                             continue
                         state = {"status": "needs_2fa", "href": cur_url}
                         break
-
                     state = st
                     break
         except Exception:
             pass
-        time.sleep(0.15)
+        time.sleep(0.14)
 
     if state.get("status") == "auth_error":
         set_agent_signed_in(False)
         _hide_agent_quietly(win)
     elif state.get("status") == "needs_2fa":
-        # Always pop open for 2FA phone verification so the user can approve normally
         set_agent_signed_in(False)
         _show_agent_front(win)
         _start_mail_login_watcher()
@@ -816,8 +886,7 @@ def _start_mail_login_watcher():
 
     def _watch():
         try:
-            state_js = build_gmail_state_js()
-            active_email_js = _get_gmail_active_email_js()
+            state_and_email_js = _build_gmail_state_and_email_js()
             cred = get_cred("mail")
             mail_u = (cred.get("username") or "").strip().lower()
             mail_p = cred.get("password") or ""
@@ -835,12 +904,14 @@ def _start_mail_login_watcher():
                     if login_js and "accounts.google.com" in cur_url and "/challenge/" not in cur_url:
                         win.evaluate_js(login_js)
                     elif "mail.google.com/mail/" in cur_url:
-                        raw = win.evaluate_js(state_js)
-                        st = json.loads(raw) if isinstance(raw, str) else (raw or {})
-                        if st.get("status") == "ready":
-                            active_addr = (win.evaluate_js(active_email_js) or "").strip().lower()
-                            if not mail_u or not active_addr or active_addr == mail_u:
-                                time.sleep(0.6)
+                        raw = win.evaluate_js(state_and_email_js)
+                        if raw:
+                            bundle = json.loads(raw) if isinstance(raw, str) else raw
+                            st_raw = bundle.get("state")
+                            st = json.loads(st_raw) if isinstance(st_raw, str) else (st_raw or {})
+                            active_addr = (bundle.get("email") or "").strip().lower()
+                            if st.get("status") == "ready" and (not mail_u or not active_addr or active_addr == mail_u):
+                                time.sleep(0.5)
                                 run_mail_agent_sync(allow_popup=False, trigger_refresh=False)
                                 return
                 except Exception:
@@ -880,19 +951,19 @@ def run_mail_agent_sync(allow_popup=False, trigger_refresh=True, cred_override=N
         if trigger_refresh and not is_fresh:
             try:
                 win.evaluate_js(build_gmail_refresh_js())
-                time.sleep(0.3)
+                time.sleep(0.22)
                 load_js = _is_gmail_loading_js()
-                wait_until = time.time() + 1.1
+                wait_until = time.time() + 0.85
                 while time.time() < wait_until:
                     if not win.evaluate_js(load_js):
                         break
-                    time.sleep(0.15)
+                    time.sleep(0.12)
             except Exception:
                 pass
 
         scraped = None
         scrape_js = build_gmail_scrape_js()
-        for _ in range(8):
+        for _ in range(6):
             try:
                 raw = win.evaluate_js(scrape_js)
                 if raw:
@@ -901,7 +972,7 @@ def run_mail_agent_sync(allow_popup=False, trigger_refresh=True, cred_override=N
                         break
             except Exception:
                 pass
-            time.sleep(0.15)
+            time.sleep(0.12)
 
         rows = (scraped or {}).get("rows", [])
         gmail_base = (scraped or {}).get("base") or state.get("base") or "https://mail.google.com/mail/u/0/"
@@ -969,21 +1040,20 @@ def run_mail_agent_fetch_body(uid, legacy_id="", subject=""):
 
 
 def mail_agent_worker():
+    """Lazy background refresher — never spawns a second Chromium process during laptop boot."""
     while True:
         time.sleep(300)
         try:
             if _mail_agent_state["win"] is None or not _clean_saved_status().get("mail"):
                 continue
             cache = get_daily_mail_cache()
-            with wifi_lock:
-                is_online = wifi_status_cache.get("state") == "connected"
-            if is_online and cache.get("agent_signed_in"):
+            if cache.get("agent_signed_in") and _fast_tls_reachable(timeout=0.5):
                 run_mail_agent_sync(allow_popup=False, trigger_refresh=True)
         except Exception:
             pass
 
 
-# ---------------- Interactive Portal Helpers (Used for Normal Open & 2FA Fallback) ----------------
+# ---------------- Interactive Portal Helpers ----------------
 
 def _open_fedena_interactive_window(cred):
     win = webview.create_window("Fedena Portal", "https://fedena.rajagiri.edu/", width=1100, height=750)
@@ -1057,7 +1127,7 @@ def _open_moodle_interactive_window(cred, target_url=MOODLE_MY_URL):
     return win
 
 
-# ---------------- Fast Selective Auto-Sync Orchestrator ----------------
+# ---------------- Fast Non-Blocking Auto-Sync Orchestrator ----------------
 
 def _set_startup_step(name, status, message="", auth_error=False):
     with _startup_sync_lock:
@@ -1096,6 +1166,9 @@ def start_startup_sync(force=False, allow_mail_popup=False, target_services=None
     if not targets:
         return False
 
+    # Avoid spawning a second heavy Chromium process on cold boot; sync Mail immediately only when explicitly requested or already warm
+    run_mail_now = ("mail" in targets) and (force or _mail_agent_state["win"] is not None)
+
     now = time.time()
     with _startup_sync_lock:
         if _startup_sync_state["running"]:
@@ -1109,21 +1182,20 @@ def start_startup_sync(force=False, allow_mail_popup=False, target_services=None
             "wifi": "syncing",
             "fedena": "queued" if "fedena" in targets else "skipped",
             "moodle": "queued" if "lms" in targets else "skipped",
-            "mail": "queued" if "mail" in targets else "skipped",
+            "mail": "queued" if run_mail_now else "skipped",
         }
         _startup_sync_state["messages"] = {}
         _startup_sync_state["auth_errors"] = {}
 
     def _orchestrate():
         try:
-            # Step 1: Ultra-fast connectivity check (~60ms TLS probe avoids blocking on netsh/ping)
             wifi_ok = False
             with wifi_lock:
                 cached_w = dict(wifi_status_cache)
 
             if not wifi_creds_changed and (
-                (cached_w.get("state") == "connected" and (time.time() - cached_w.get("updated_at", 0.0)) < 35.0)
-                or _fast_tls_reachable()
+                (cached_w.get("state") == "connected" and (time.time() - cached_w.get("updated_at", 0.0)) < 60.0)
+                or _fast_tls_reachable(timeout=0.55)
             ):
                 wifi_ok = True
                 _set_startup_step("wifi", "done", "Online")
@@ -1132,14 +1204,14 @@ def start_startup_sync(force=False, allow_mail_popup=False, target_services=None
                 wifi_session["manual_disconnect"] = False
                 preferred = _clean_settings()["campus_ssid"]
                 if wifi_creds_changed:
-                    ok_w, msg_w, _ = _connect_wifi_serialized(target_ssid=preferred)
+                    ok_w, msg_w, _ = _connect_wifi_serialized(target_ssid=preferred, force_switch=(preferred in CAMPUS_SSIDS))
                     if ok_w:
                         wifi_ok = True
                         _set_startup_step("wifi", "done", msg_w or "Connected")
                     elif _is_auth_failure(msg_w):
                         _set_startup_step("wifi", "auth_error", "The username or password for Rajagiri Wi-Fi is wrong.", auth_error=True)
                     else:
-                        wifi_ok = _fast_tls_reachable()
+                        wifi_ok = _fast_tls_reachable(timeout=0.55)
                         _set_startup_step("wifi", "done" if wifi_ok else "offline", msg_w or "Offline")
                         _trigger_async_wifi_refresh(force=True)
                 else:
@@ -1158,7 +1230,6 @@ def start_startup_sync(force=False, allow_mail_popup=False, target_services=None
                         _set_startup_step(k, "skipped", "Connect to Wi-Fi first")
                 return
 
-            # Step 2: Sync Fedena, Moodle, and Mail in parallel (with automatic 2FA popup fallback)
             def _sync_fedena_task():
                 cred = get_cred("fedena")
                 if not cred.get("username") or not cred.get("password"):
@@ -1231,25 +1302,33 @@ def start_startup_sync(force=False, allow_mail_popup=False, target_services=None
                 fast_threads.append(threading.Thread(target=_sync_fedena_task, daemon=True))
             if "lms" in targets:
                 fast_threads.append(threading.Thread(target=_sync_moodle_task, daemon=True))
-            mail_thread = threading.Thread(target=_sync_mail_task, daemon=True) if "mail" in targets else None
+            mail_thread = threading.Thread(target=_sync_mail_task, daemon=True) if run_mail_now else None
 
             for t in fast_threads:
                 t.start()
             if mail_thread:
                 mail_thread.start()
 
+            deadline_loader = time.time() + 2.5
             for t in fast_threads:
-                t.join(timeout=6.0)
+                t.join(timeout=max(0.0, deadline_loader - time.time()))
             if mail_thread:
-                mail_thread.join(timeout=1.2)
+                mail_thread.join(timeout=min(0.8, max(0.0, deadline_loader - time.time())))
 
             with _startup_sync_lock:
                 _startup_sync_state["loader_ready"] = True
 
+            for t in fast_threads:
+                if t.is_alive():
+                    t.join(timeout=15.0)
             if mail_thread and mail_thread.is_alive():
                 mail_thread.join(timeout=18.0)
         finally:
             with _startup_sync_lock:
+                for k, v in list(_startup_sync_state["steps"].items()):
+                    if v in ("syncing", "queued"):
+                        _startup_sync_state["steps"][k] = "error"
+                        _startup_sync_state["messages"][k] = "Sync timed out"
                 _startup_sync_state["loader_ready"] = True
                 _startup_sync_state["running"] = False
                 _startup_sync_state["completed_ts"] = time.time()
@@ -1271,9 +1350,9 @@ def ensure_internet(fast=True, try_portal_login=True):
     if fast:
         with wifi_lock:
             cached = dict(wifi_status_cache)
-        if cached.get("state") == "connected" and (time.time() - cached.get("updated_at", 0.0)) < 35.0:
+        if cached.get("state") == "connected" and (time.time() - cached.get("updated_at", 0.0)) < 90.0:
             return True, ""
-        if _fast_tls_reachable():
+        if _fast_tls_reachable(timeout=0.45):
             _trigger_async_wifi_refresh(force=False)
             return True, ""
 
@@ -1281,9 +1360,14 @@ def ensure_internet(fast=True, try_portal_login=True):
     status = _refresh_wifi_cache(force=True)
     if status["state"] == "connected":
         return True, ""
-    if try_portal_login and not wifi_session["manual_disconnect"]:
-        if status["state"] == "login_needed" or get_campus_signal_map():
-            ok, msg, _ = _connect_wifi_serialized(target_ssid=preferred)
+    if try_portal_login and not wifi_session["manual_disconnect"] and not _is_non_campus_wifi_active(status) and not _is_adapter_busy(status):
+        if status["state"] == "login_needed":
+            target = _resolve_target_ssid(status, preferred)
+            force_sw = (preferred in CAMPUS_SSIDS and canonical_ssid(status.get("connected_ssid", "")) != preferred)
+            ok, msg, _ = _connect_wifi_serialized(target_ssid=target, force_switch=force_sw)
+            return ok, msg
+        if status["state"] == "offline" and not status.get("connected_ssid") and get_campus_signal_map():
+            ok, msg, _ = _connect_wifi_serialized(target_ssid=preferred, force_switch=(preferred in CAMPUS_SSIDS))
             return ok, msg
     return False, "Wi-Fi is not connected. Connect to Rajagiri Wi-Fi first."
 
@@ -1441,7 +1525,6 @@ def _save_profile_and_creds(data, require_name=False):
     if saved_after.get("wifi"):
         set_setting("setup_completed", "1")
 
-    # Account-switch isolation: wipe previous student's cache & force Google logout when email changes
     mail_user_changed = (new_mail.get("username") or "").strip().lower() != (old_creds["mail"].get("username") or "").strip().lower()
     if mail_user_changed:
         _reset_mail_agent_session(clear_cache_file=True, force_logout=True)
@@ -1537,7 +1620,10 @@ def api_wifi_status():
         with wifi_lock:
             status = dict(wifi_status_cache)
             age = time.time() - status.get("updated_at", 0.0)
-        if age > 12.0 or status.get("updated_at", 0.0) == 0.0 or status.get("state") == "unconfigured":
+        if age > 15.0 or status.get("updated_at", 0.0) == 0.0 or status.get("state") in ("unconfigured", "checking"):
+            if status.get("state") == "unconfigured":
+                status["state"] = "checking"
+                status["label"] = "Checking Wi-Fi..."
             _trigger_async_wifi_refresh(force=True)
 
     status.update({
@@ -1576,7 +1662,7 @@ def api_wifi():
         target_net = "Auto"
     set_setting("campus_ssid", target_net)
     wifi_session["manual_disconnect"] = False
-    ok, msg, active_net = _connect_wifi_serialized(target_ssid=target_net, force_switch=(target_net != "Auto"))
+    ok, msg, active_net = _connect_wifi_serialized(target_ssid=target_net, force_switch=(target_net in CAMPUS_SSIDS))
     auth_err = (not ok) and _is_auth_failure(msg)
     if not ok:
         with wifi_lock:
@@ -1606,7 +1692,7 @@ def api_wifi_disconnect():
 def api_wifi_speedtest():
     if not _clean_saved_status().get("wifi"):
         return jsonify({"ok": False, "mbps": 0, "ping_ms": None, "message": "Save Wi-Fi credentials first."})
-    ok, mbps, ping, msg = run_speed_test(duration=2.5)
+    ok, mbps, ping, msg = run_speed_test(duration=2.2)
     if ok and mbps > 0:
         wifi_session["last_speed_mbps"] = mbps
     return jsonify({"ok": ok, "mbps": mbps, "ping_ms": ping, "message": msg})
@@ -1920,9 +2006,8 @@ if __name__ == "__main__":
         with open(_RUNTIME_FILE, "w", encoding="utf-8") as f:
             json.dump({"port": port, "token": HUB_API_TOKEN}, f)
 
+        # Start Flask and create window FIRST so boot-to-screen is immediate
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        threading.Thread(target=wifi_watchdog_worker, daemon=True).start()
-        threading.Thread(target=mail_agent_worker, daemon=True).start()
 
         cache_dir = os.path.join(_DATA_DIR, "webview")
         os.makedirs(cache_dir, exist_ok=True)
@@ -1953,6 +2038,10 @@ if __name__ == "__main__":
                 except Exception:
                     pass
             win.events.loaded += lambda: threading.Thread(target=hide_after_warm, daemon=True).start()
+
+        # Start background workers after main window creation
+        threading.Thread(target=wifi_watchdog_worker, daemon=True).start()
+        threading.Thread(target=mail_agent_worker, daemon=True).start()
 
         webview.start(gui="edgechromium", private_mode=False, storage_path=cache_dir)
     except Exception:

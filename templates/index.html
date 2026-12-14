@@ -832,7 +832,7 @@
     const EYE_OFF_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
     const SERVICE_LABELS = { wifi: "Rajagiri Wi-Fi", fedena: "Fedena ERP", lms: "Moodle LMS", moodle: "Moodle LMS", mail: "College Mail" };
 
-    let toastTimer, currentWifiState = "unconfigured", connectedSsid = "", lastSyncedSsid = "", wifiBusy = false, sessionStartEpoch = null;
+    let toastTimer, wifiCheckingTimer = null, currentWifiState = "unconfigured", connectedSsid = "", lastSyncedSsid = "", wifiBusy = false, sessionStartEpoch = null;
     let mailCache = {{ mail_cache | tojson }};
     let fedenaCache = {{ fedena_cache | tojson }};
     let moodleCache = {{ moodle_cache | tojson }};
@@ -867,7 +867,7 @@
       const s = String(name || "").trim(), low = s.toLowerCase();
       if (low === "auto") return "Auto";
       if (/^rajagiri[\s_-]*2$/.test(low) || /^_owetm_rajagiri[\s_-]+2(\D|$)/.test(low)) return "Rajagiri 2";
-      if (/^rajagiri$/.test(low) || low.includes("rajagiri")) return "Rajagiri";
+      if (/^rajagiri$/.test(low) || /^_owetm_rajagiri(?:[\s_-]+(?!2(?:\D|$)).*)?$/.test(low)) return "Rajagiri";
       return s;
     }
 
@@ -1146,6 +1146,7 @@
     }
 
     function renderUnconfiguredWifi() {
+      clearTimeout(wifiCheckingTimer);
       currentWifiState = "unconfigured"; connectedSsid = ""; sessionStartEpoch = null;
       document.getElementById("wifi-status-pill").className = "pill-btn";
       document.getElementById("wifi-status-text").textContent = "Not Set Up";
@@ -1183,6 +1184,12 @@
         if (!speedBtn.disabled) speedBtn.textContent = data.last_speed_mbps > 0 ? `${data.last_speed_mbps} Mbps` : "Speed";
         if (data.switching) noteEl.textContent = "Benchmarking Rajagiri vs Rajagiri 2...";
         else if (data.last_switch_note) noteEl.textContent = data.last_switch_note;
+        else if (data.state === "connected") noteEl.textContent = `Connected to ${netLabel}.`;
+        else if (data.state === "checking") noteEl.textContent = "Checking campus Wi-Fi status...";
+        clearTimeout(wifiCheckingTimer);
+        if (data.state === "checking") {
+          wifiCheckingTimer = setTimeout(() => { if (!wifiBusy && savedStatus.wifi) checkWifiStatus(false); }, 1400);
+        }
         sessionStartEpoch = (data.state === "connected" && data.uptime_sec !== undefined) ? Math.floor(Date.now() / 1000) - data.uptime_sec : null;
         renderUptime(); updateWifiMainButton();
         if (notify) showToast(`Wi-Fi: ${displayBadge} (${netLabel})`, data.state !== "login_needed");
@@ -1637,9 +1644,13 @@
       } catch {}
     }
 
-    if (!needsSetup && savedStatus.wifi) setTimeout(() => runAutoSyncOnOpen(false), 200);
+    if (!needsSetup && savedStatus.wifi) setTimeout(() => runAutoSyncOnOpen(false), 700);
+    let lastFocusRefreshTs = 0;
     window.addEventListener("focus", () => {
       if (needsSetup || !savedStatus.wifi) return;
+      const now = Date.now();
+      if (now - lastFocusRefreshTs < 10000) return;
+      lastFocusRefreshTs = now;
       checkWifiStatus(false); refreshFedenaData(); refreshMoodleData(); refreshMailData(); runAutoSyncOnOpen(false);
     });
 
@@ -1758,7 +1769,7 @@
         const data = await (await fetch("/api/vault/wipe", { method: "POST" })).json();
         closeWipeModal(); showToast(data.message || "Vault cleared.", data.ok);
         if (data.ok) {
-          clearInterval(startupPollTimer); clearInterval(mailLoginPollTimer);
+          clearInterval(startupPollTimer); clearInterval(mailLoginPollTimer); clearTimeout(wifiCheckingTimer);
           savedStatus = { wifi: false, fedena: false, lms: false, mail: false };
           needsSetup = true;
           updateGreeting("");

@@ -1,3 +1,4 @@
+import hashlib
 import http.cookiejar
 import json
 import math
@@ -21,10 +22,14 @@ DEBUG_FILE = os.path.join(DATA_DIR, "fedena_debug.json")
 
 FEDENA_BASE = "https://fedena.rajagiri.edu/"
 FEDENA_ATTENDANCE_URL = "https://fedena.rajagiri.edu/attendance_reports/consolidated_attendance_report"
-SYNC_COOLDOWN_SEC = 8
+SYNC_COOLDOWN_SEC = 5
+_SESSION_TTL_SEC = 900.0
+
 _sync_lock = threading.Lock()
+_session_lock = threading.Lock()
 _last_sync_ts = 0.0
 _SSL_CTX = ssl._create_unverified_context()
+_session_state = {"opener": None, "username": "", "pw_hash": "", "ts": 0.0}
 
 
 # ---------------- 75% Attendance Math & Payload Enrichment ----------------
@@ -355,7 +360,6 @@ def _parse_num(s):
 
 
 def _find_header_row_idx(rows):
-    """Finds the actual header row even when Fedena inserts a blank spacer <tr> first."""
     for idx, row in enumerate(rows[:4]):
         joined = " ".join(c.lower() for c in row)
         if any(k in joined for k in ("subject", "total hours attended", "duty leave", "percentage")):
@@ -454,7 +458,6 @@ def _extract_attendance_from_tables(tables, page_url):
                     })
                 continue
 
-            # Standard Present / Total Fedena table fallback
             if pres is None and tot is not None and ab is not None:
                 pres = max(0.0, tot - ab)
             if pres is not None and tot is not None and tot > 0 and pres <= tot * 1.1:
@@ -485,7 +488,7 @@ def _extract_attendance_from_tables(tables, page_url):
     return None
 
 
-def _http_get(opener, url, timeout=8.0):
+def _http_get(opener, url, timeout=7.5):
     req = urllib.request.Request(
         url,
         headers={
@@ -497,7 +500,7 @@ def _http_get(opener, url, timeout=8.0):
         return resp.geturl(), resp.read().decode("utf-8", errors="ignore")
 
 
-def _http_post(opener, url, payload, referer="", timeout=8.0):
+def _http_post(opener, url, payload, referer="", timeout=7.5):
     data = urllib.parse.urlencode(payload).encode("utf-8")
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36",
@@ -519,8 +522,82 @@ def _find_login_form(forms):
     return None
 
 
+def _pw_digest(password):
+    return hashlib.sha256((password or "").encode("utf-8")).hexdigest()
+
+
+def _invalidate_session():
+    with _session_lock:
+        _session_state.update({"opener": None, "username": "", "pw_hash": "", "ts": 0.0})
+
+
+def _get_session(username, password, force_login=False):
+    """Returns a cached authenticated opener + (dash_url, dash_html) when fresh login occurred."""
+    username = (username or "").strip()
+    password = password or ""
+    pw_h = _pw_digest(password)
+    if not username or not password:
+        return None, "", "", "Save Fedena credentials in the Vault first."
+
+    with _session_lock:
+        now = time.time()
+        if (
+            not force_login
+            and _session_state["opener"] is not None
+            and _session_state["username"] == username
+            and _session_state["pw_hash"] == pw_h
+            and (now - _session_state["ts"] < _SESSION_TTL_SEC)
+        ):
+            return _session_state["opener"], "", "", ""
+
+        cj = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=_SSL_CTX),
+            urllib.request.HTTPCookieProcessor(cj),
+        )
+
+        login_url, login_html = _http_get(opener, FEDENA_BASE)
+        p_login = _FedenaHTMLParser()
+        p_login.feed(login_html)
+        form = _find_login_form(p_login.forms)
+        if not form:
+            return None, "", "", "Could not detect Fedena login form."
+
+        payload = {}
+        user_field = "user[username]"
+        pass_field = "user[password]"
+        for inp in form["inputs"]:
+            name = inp["name"]
+            if not name:
+                continue
+            itype = inp["type"]
+            if itype == "password" or "password" in name.lower():
+                pass_field = name
+            elif itype == "text" and ("user" in name.lower() or "login" in name.lower()):
+                user_field = name
+            elif itype in ("hidden", "submit"):
+                payload[name] = inp["value"]
+
+        if p_login.csrf_token and "authenticity_token" not in payload:
+            payload["authenticity_token"] = p_login.csrf_token
+        payload[user_field] = username
+        payload[pass_field] = password
+
+        post_url = urllib.parse.urljoin(login_url, form["action"] or "/")
+        dash_url, dash_html = _http_post(opener, post_url, payload, referer=login_url)
+
+        p_dash = _FedenaHTMLParser()
+        p_dash.feed(dash_html)
+        if _find_login_form(p_dash.forms):
+            _session_state.update({"opener": None, "username": "", "pw_hash": "", "ts": 0.0})
+            return None, "", "", "Fedena login rejected. Check your username/password in the Vault."
+
+        _session_state.update({"opener": opener, "username": username, "pw_hash": pw_h, "ts": time.time()})
+        return opener, dash_url, dash_html, ""
+
+
 def _rank_next_hop_urls(links, base_url, extra_html=""):
-    """Fallback crawler scoring: Profile -> Report center -> Current attendnce / Consolidated report."""
     candidates = []
     seen = set()
 
@@ -586,10 +663,9 @@ def _finish_sync(parsed, t0):
 
 def sync_fedena_http(username, password, force=False):
     """
-    Fast (~1-2s), 100% local Pure-HTTP Fedena attendance sync.
-    - Signs in once (never retries on rejection to prevent lockouts).
-    - Hits Rajagiri's consolidated_attendance_report endpoint directly in 1 request.
-    - Falls back to breadcrumb crawling only if the direct endpoint changes.
+    Fast Pure-HTTP Fedena sync with 15-minute persistent session caching:
+    - Reuses active cookies (1 HTTPS request total -> ~0.3-0.5s).
+    - Re-authenticates automatically once if session expires.
     """
     global _last_sync_ts
     username = (username or "").strip()
@@ -601,7 +677,7 @@ def sync_fedena_http(username, password, force=False):
 
     now = time.time()
     if not force and (now - _last_sync_ts) < SYNC_COOLDOWN_SEC:
-        wait_s = int(SYNC_COOLDOWN_SEC - (now - _last_sync_ts))
+        wait_s = max(1, int(SYNC_COOLDOWN_SEC - (now - _last_sync_ts)))
         return {"ok": False, "message": f"Wait {wait_s}s before syncing Fedena again.", "data": cached}
 
     if not _sync_lock.acquire(blocking=False):
@@ -611,75 +687,59 @@ def sync_fedena_http(username, password, force=False):
     t0 = time.perf_counter()
 
     try:
-        cj = http.cookiejar.CookieJar()
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            urllib.request.HTTPSHandler(context=_SSL_CTX),
-            urllib.request.HTTPCookieProcessor(cj),
-        )
+        opener, dash_url, dash_html, err = _get_session(username, password, force_login=False)
+        if err:
+            return {"ok": False, "message": err, "data": cached}
 
-        # 1) Sign in once
-        login_url, login_html = _http_get(opener, FEDENA_BASE)
-        p_login = _FedenaHTMLParser()
-        p_login.feed(login_html)
-        form = _find_login_form(p_login.forms)
-        if not form:
-            return {"ok": False, "message": "Could not detect Fedena login form.", "data": cached}
-
-        payload = {}
-        user_field = "user[username]"
-        pass_field = "user[password]"
-        for inp in form["inputs"]:
-            name = inp["name"]
-            if not name:
-                continue
-            itype = inp["type"]
-            if itype == "password" or "password" in name.lower():
-                pass_field = name
-            elif itype == "text" and ("user" in name.lower() or "login" in name.lower()):
-                user_field = name
-            elif itype in ("hidden", "submit"):
-                payload[name] = inp["value"]
-
-        if p_login.csrf_token and "authenticity_token" not in payload:
-            payload["authenticity_token"] = p_login.csrf_token
-        payload[user_field] = username
-        payload[pass_field] = password
-
-        post_url = urllib.parse.urljoin(login_url, form["action"] or "/")
-        dash_url, dash_html = _http_post(opener, post_url, payload, referer=login_url)
-
-        p_dash = _FedenaHTMLParser()
-        p_dash.feed(dash_html)
-        if _find_login_form(p_dash.forms):
-            return {
-                "ok": False,
-                "message": "Fedena login rejected. Check your username/password in the Vault.",
-                "data": cached,
-            }
-
-        # 2) Fast path: hit the exact Consolidated Attendance Report endpoint directly
+        used_cached_session = not bool(dash_html)
         direct_urls = []
         for u in (cached.get("attendance_url"), FEDENA_ATTENDANCE_URL):
             if u and u not in direct_urls:
                 direct_urls.append(u)
 
         debug_visited = []
-        queued = {dash_url.split("#")[0]}
-        for url in direct_urls:
-            queued.add(url.split("#")[0])
-            try:
-                final_url, html = _http_get(opener, url, timeout=7.0)
-                p = _FedenaHTMLParser()
-                p.feed(html)
-                debug_visited.append({"score": 120, "url": final_url, "tables": len(p.tables)})
-                parsed = _extract_attendance_from_tables(p.tables, final_url)
-                if parsed:
-                    return _finish_sync(parsed, t0)
-            except Exception as e:
-                debug_visited.append({"score": 120, "url": url, "error": str(e)[:80]})
 
-        # 3) Fallback crawler only if the direct URL didn't yield the table
+        def _try_direct(op):
+            for url in direct_urls:
+                try:
+                    final_url, html = _http_get(op, url, timeout=7.0)
+                    p = _FedenaHTMLParser()
+                    p.feed(html)
+                    if _find_login_form(p.forms):
+                        return None, True
+                    debug_visited.append({"score": 120, "url": final_url, "tables": len(p.tables)})
+                    parsed = _extract_attendance_from_tables(p.tables, final_url)
+                    if parsed:
+                        return parsed, False
+                except Exception as e:
+                    debug_visited.append({"score": 120, "url": url, "error": str(e)[:80]})
+            return None, False
+
+        parsed, session_expired = _try_direct(opener)
+        if parsed:
+            with _session_lock:
+                _session_state["ts"] = time.time()
+            return _finish_sync(parsed, t0)
+
+        # If cached session expired, re-login cleanly once and retry direct fetch
+        if used_cached_session and session_expired:
+            opener, dash_url, dash_html, err = _get_session(username, password, force_login=True)
+            if err:
+                return {"ok": False, "message": err, "data": cached}
+            parsed, _ = _try_direct(opener)
+            if parsed:
+                return _finish_sync(parsed, t0)
+
+        # Fallback breadcrumb crawler only if direct endpoint changed
+        if not dash_html:
+            dash_url, dash_html = _http_get(opener, FEDENA_BASE, timeout=7.0)
+        p_dash = _FedenaHTMLParser()
+        p_dash.feed(dash_html)
+        if _find_login_form(p_dash.forms):
+            _invalidate_session()
+            return {"ok": False, "message": "Fedena session expired. Try Sync again.", "data": cached}
+
+        queued = {dash_url.split("#")[0]} | {u.split("#")[0] for u in direct_urls}
         queue = []
 
         def enqueue(score, url):
@@ -717,15 +777,7 @@ def sync_fedena_http(username, password, force=False):
                 debug_visited.append({"score": score, "url": url, "error": str(e)[:80]})
 
         with open(DEBUG_FILE, "w", encoding="utf-8") as df:
-            json.dump(
-                {
-                    "dash_url": dash_url,
-                    "dash_links": p_dash.links[:40],
-                    "tried": debug_visited,
-                },
-                df,
-                indent=2,
-            )
+            json.dump({"dash_url": dash_url, "dash_links": p_dash.links[:40], "tried": debug_visited}, df, indent=2)
 
         return {
             "ok": False,
@@ -734,11 +786,7 @@ def sync_fedena_http(username, password, force=False):
         }
 
     except Exception as e:
-        return {
-            "ok": False,
-            "message": f"Fedena sync error: {str(e)[:120]}",
-            "data": cached,
-        }
+        return {"ok": False, "message": f"Fedena sync error: {str(e)[:120]}", "data": cached}
     finally:
         _sync_lock.release()
 
@@ -746,7 +794,6 @@ def sync_fedena_http(username, password, force=False):
 # ---------------- Auto-Capture Helper for "Open Portal" ----------------
 
 def build_scrape_js():
-    """Auto-captures the Consolidated Attendance Report URL + table whenever viewed in Open Portal."""
     return r"""
     (function() {
         if (document.querySelector('#user_password, input[name="user[password]"]')) return null;

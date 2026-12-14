@@ -45,10 +45,11 @@ _STRICT_NO_REDIRECT_OPENER = urllib.request.build_opener(
 
 _portal_cache = {}
 _saved_profiles_cache = {"profiles": [], "ts": 0.0}
+_iface_cache = {"data": None, "ts": 0.0}
 
 
 def canonical_ssid(name):
-    """Normalizes campus SSID variants to 'Auto', 'Rajagiri', or 'Rajagiri 2'."""
+    """Strictly normalizes campus SSID variants to 'Auto', 'Rajagiri', or 'Rajagiri 2'."""
     raw = (name or "").strip()
     low = raw.lower()
     if low == "auto":
@@ -60,7 +61,12 @@ def canonical_ssid(name):
     return raw
 
 
-def _run_netsh(args_or_cmd, timeout=5):
+def is_campus_ssid(ssid):
+    """Returns True ONLY for Rajagiri / Rajagiri 2 (never guest/staff/unrelated networks)."""
+    return canonical_ssid(ssid) in CAMPUS_SSIDS
+
+
+def _run_netsh(args_or_cmd, timeout=4.5):
     try:
         cmd = args_or_cmd if isinstance(args_or_cmd, str) else ["netsh"] + args_or_cmd
         res = subprocess.run(
@@ -78,7 +84,7 @@ def _run_netsh(args_or_cmd, timeout=5):
 
 
 def _normalize_ssid(ssid, profile=""):
-    """Maps Windows Profile and OWE transition SSIDs cleanly to Rajagiri / Rajagiri 2."""
+    """Maps Windows Profile and OWE transition SSIDs strictly to Rajagiri / Rajagiri 2 without misclassifying other networks."""
     prof = (profile or "").strip()
     prof_low = prof.lower()
     if re.fullmatch(r"rajagiri[\s_-]*2", prof_low):
@@ -88,23 +94,19 @@ def _normalize_ssid(ssid, profile=""):
 
     raw = (ssid or "").strip()
     raw_low = raw.lower()
-    if re.fullmatch(r"rajagiri[\s_-]*2", raw_low):
+    if re.fullmatch(r"rajagiri[\s_-]*2", raw_low) or re.match(r"^_owetm_rajagiri[\s_-]+2(?:\D|$)", raw_low):
         return "Rajagiri 2"
-    if re.fullmatch(r"rajagiri", raw_low):
+    if re.fullmatch(r"rajagiri", raw_low) or re.match(r"^_owetm_rajagiri(?:[\s_-]+(?!2(?:\D|$)).*)?$", raw_low):
         return "Rajagiri"
-    if re.match(r"^_owetm_rajagiri[\s_-]+2(?:\D|$)", raw_low):
-        return "Rajagiri 2"
 
     if prof and not prof_low.startswith("_owetm_"):
         return prof
-    if "rajagiri" in raw_low:
-        return "Rajagiri"
     return raw
 
 
 def _get_saved_profiles(force=False):
     now = time.time()
-    if not force and _saved_profiles_cache["profiles"] and (now - _saved_profiles_cache["ts"] < 60):
+    if not force and _saved_profiles_cache["profiles"] and (now - _saved_profiles_cache["ts"] < 120):
         return _saved_profiles_cache["profiles"]
 
     out = _run_netsh(["wlan", "show", "profiles"])
@@ -132,8 +134,12 @@ def _resolve_windows_profile(target_ssid):
     return None
 
 
-def get_wifi_interface_info():
-    """Parses each Windows Wi-Fi interface block independently so virtual adapters never corrupt state."""
+def get_wifi_interface_info(fresh=True):
+    """Parses each Windows Wi-Fi interface block independently with optional 2s micro-cache."""
+    now = time.time()
+    if not fresh and _iface_cache["data"] is not None and (now - _iface_cache["ts"] < 2.0):
+        return dict(_iface_cache["data"])
+
     out = _run_netsh(["wlan", "show", "interfaces"])
     blocks = []
     cur = None
@@ -171,9 +177,11 @@ def get_wifi_interface_info():
         blocks.append(cur)
 
     if not blocks:
-        return {"connected": False, "state": "disconnected", "interface": "", "ssid": "", "profile": "", "signal": ""}
+        res = {"connected": False, "state": "disconnected", "interface": "", "ssid": "", "profile": "", "signal": ""}
+        _iface_cache["data"] = res
+        _iface_cache["ts"] = now
+        return dict(res)
 
-    # Prefer an actively connected interface; otherwise prefer primary "Wi-Fi" adapter
     chosen = None
     for b in blocks:
         if b["state"] == "connected" and (b["ssid"] or b["profile"]):
@@ -189,7 +197,7 @@ def get_wifi_interface_info():
 
     connected = chosen["state"] == "connected" and bool(chosen["ssid"] or chosen["profile"])
     clean_name = _normalize_ssid(chosen["ssid"], chosen["profile"]) if connected else ""
-    return {
+    res = {
         "connected": connected,
         "state": chosen["state"] or "disconnected",
         "interface": chosen["interface"],
@@ -197,10 +205,32 @@ def get_wifi_interface_info():
         "profile": chosen["profile"] if connected else "",
         "signal": chosen["signal"] if connected else "",
     }
+    _iface_cache["data"] = res
+    _iface_cache["ts"] = now
+    return dict(res)
 
 
-def _get_wifi_ip_and_gateway(interface_name=""):
-    """Returns (ipv4, gateway) for the active Wi-Fi adapter, ignoring APIPA (169.254.x.x)."""
+def _fast_local_ipv4():
+    """<1ms socket route check to get active IPv4 without spawning netsh."""
+    for target in ((PORTAL_HOST, PORTAL_PORT), ("1.1.1.1", 443)):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(target)
+                ip = s.getsockname()[0]
+                if ip and not ip.startswith(("169.254.", "127.", "0.")):
+                    return ip
+        except Exception:
+            continue
+    return ""
+
+
+def _get_wifi_ip_and_gateway(interface_name="", need_gateway=False):
+    """Returns (ipv4, gateway). Uses <1ms socket lookup unless gateway is explicitly required."""
+    if not need_gateway:
+        fast_ip = _fast_local_ipv4()
+        if fast_ip:
+            return fast_ip, ""
+
     out = _run_netsh(["interface", "ip", "show", "addresses"])
     target_low = (interface_name or "").strip().lower()
     in_wifi = False
@@ -230,24 +260,24 @@ def _get_wifi_ip_and_gateway(interface_name=""):
                 cand = m_gw.group(1)
                 if not cand.startswith(("0.", "127.")):
                     gateway = cand
-        if ipv4 and gateway:
+        if ipv4 and (gateway or not need_gateway):
             break
     return ipv4, gateway
 
 
-def _wait_for_wifi_ip(interface_name="", timeout=4.5):
-    """Waits for Windows DHCP to finish assigning a real IPv4 address after Wi-Fi connects."""
+def _wait_for_wifi_ip(interface_name="", timeout=4.0):
+    """Waits for Windows DHCP to assign a real IPv4 address after Wi-Fi associates."""
     deadline = time.time() + timeout
     while time.time() < deadline:
-        ip, gw = _get_wifi_ip_and_gateway(interface_name)
+        ip = _fast_local_ipv4()
         if ip:
-            return ip, gw
-        time.sleep(0.25)
-    return "", ""
+            return ip, ""
+        time.sleep(0.2)
+    return _get_wifi_ip_and_gateway(interface_name, need_gateway=True)
 
 
 def get_campus_signal_map():
-    """Reads live signal % for visible Rajagiri & Rajagiri 2 APs in ~0.2s."""
+    """Reads signal % for visible Rajagiri & Rajagiri 2 APs."""
     out = _run_netsh(["wlan", "show", "networks", "mode=bssid"])
     signals = {}
     current_ssid = ""
@@ -267,31 +297,34 @@ def get_campus_signal_map():
     return signals
 
 
-def pick_best_campus_ssid():
-    """Returns ordered list of campus SSIDs to try, strongest saved signal first."""
+def pick_best_campus_ssid(prefer_current=True):
+    """Returns ordered list of campus SSIDs to try. Keeps current campus SSID first when prefer_current=True to prevent unnecessary hopping."""
     saved = [s for s in CAMPUS_SSIDS if _resolve_windows_profile(s)]
     if not saved:
-        return list(CAMPUS_SSIDS)
+        saved = list(CAMPUS_SSIDS)
+
+    info = get_wifi_interface_info(fresh=False)
+    cur_campus = info["ssid"] if (info["connected"] and info["ssid"] in saved) else ""
 
     signals = get_campus_signal_map()
+    ordered = list(saved)
     if signals:
         visible_saved = [s for s in saved if s in signals]
         if visible_saved:
             visible_saved.sort(key=lambda s: signals.get(s, 0), reverse=True)
-            rest = [s for s in saved if s not in visible_saved]
-            return visible_saved + rest
+            ordered = visible_saved + [s for s in saved if s not in visible_saved]
 
-    info = get_wifi_interface_info()
-    if info["connected"] and info["ssid"] in saved:
-        return [info["ssid"]] + [s for s in saved if s != info["ssid"]]
-    return saved
+    if prefer_current and cur_campus and cur_campus in ordered:
+        # Keep current campus SSID first unless its signal is critically weak (<30%) and the other is much stronger
+        cur_sig = signals.get(cur_campus, 100)
+        best_other = max((signals.get(s, 0) for s in ordered if s != cur_campus), default=0)
+        if cur_sig >= 30 or (best_other - cur_sig) < 25:
+            ordered = [cur_campus] + [s for s in ordered if s != cur_campus]
+
+    return ordered
 
 
-def _is_campus_ssid(ssid):
-    return canonical_ssid(ssid) in CAMPUS_SSIDS or "rajagiri" in (ssid or "").lower()
-
-
-def _tcp_ping_ms(host, port, timeout=1.2):
+def _tcp_ping_ms(host, port, timeout=1.0):
     t0 = time.perf_counter()
     try:
         with socket.create_connection((host, int(port)), timeout=timeout):
@@ -302,26 +335,28 @@ def _tcp_ping_ms(host, port, timeout=1.2):
 
 def _best_internet_ping_ms():
     for host, port in (("1.1.1.1", 443), ("8.8.8.8", 443)):
-        ms = _tcp_ping_ms(host, port, timeout=1.5)
+        ms = _tcp_ping_ms(host, port, timeout=1.2)
         if ms is not None:
             return ms
     return None
 
 
-def _probe_single(mode, url, timeout):
+def _probe_single_timed(mode, url, timeout):
+    t0 = time.perf_counter()
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         opener = _CAPTIVE_PROBE_OPENER if mode == "http204" else _STRICT_NO_REDIRECT_OPENER
         with opener.open(req, timeout=timeout) as resp:
-            if mode == "trace":
-                return resp.status == 200
-            return resp.status == 204
+            ok = (resp.status == 200) if mode == "trace" else (resp.status == 204)
+            if ok:
+                return True, int((time.perf_counter() - t0) * 1000)
     except Exception:
-        return False
+        pass
+    return False, None
 
 
-def _has_internet(timeout=2.2):
-    """Runs multiple probes in parallel (including DNS-free TLS 1.1.1.1); returns True on first hit."""
+def _has_internet_with_ping(timeout=1.7):
+    """Parallel internet probe returning (is_online, approx_ms) in one pass."""
     probes = (
         ("trace", "https://1.1.1.1/cdn-cgi/trace"),
         ("https204", "https://cp.cloudflare.com/generate_204"),
@@ -329,22 +364,38 @@ def _has_internet(timeout=2.2):
         ("http204", "http://connectivitycheck.gstatic.com/generate_204"),
     )
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(probes))
-    futures = [pool.submit(_probe_single, mode, url, timeout) for mode, url in probes]
+    futures = [pool.submit(_probe_single_timed, mode, url, timeout) for mode, url in probes]
     try:
-        for fut in concurrent.futures.as_completed(futures, timeout=timeout + 0.3):
+        for fut in concurrent.futures.as_completed(futures, timeout=timeout + 0.25):
             try:
-                if fut.result():
-                    return True
+                ok, ms = fut.result()
+                if ok:
+                    return True, ms
             except Exception:
                 continue
     except concurrent.futures.TimeoutError:
         pass
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
-    return False
+    return False, None
 
 
-def _portal_post_target(scheme, host, port, endpoint, payload, timeout=2.5):
+def _has_internet(timeout=1.6):
+    ok, _ = _has_internet_with_ping(timeout=timeout)
+    return ok
+
+
+def _fast_tls_ping(host="1.1.1.1", timeout=0.5):
+    t0 = time.perf_counter()
+    try:
+        with socket.create_connection((host, 443), timeout=timeout) as sock:
+            with _STRICT_SSL_CTX.wrap_socket(sock, server_hostname=host):
+                return int((time.perf_counter() - t0) * 1000)
+    except Exception:
+        return None
+
+
+def _portal_post_target(scheme, host, port, endpoint, payload, timeout=2.4):
     encoded = urllib.parse.urlencode(payload).encode("utf-8")
     headers = {
         "Content-Type": "application/x-www-form-urlencoded",
@@ -360,7 +411,7 @@ def _portal_post_target(scheme, host, port, endpoint, payload, timeout=2.5):
         return False, str(e)
 
 
-def _portal_get_target(scheme, host, port, endpoint, params, timeout=2.2):
+def _portal_get_target(scheme, host, port, endpoint, params, timeout=2.0):
     qs = urllib.parse.urlencode(params)
     url = f"{scheme}://{host}:{port}/{endpoint}?{qs}"
     try:
@@ -393,10 +444,7 @@ def _parse_portal_xml(body):
 
 
 def send_portal_keepalive(username, ssid=""):
-    """
-    Sends Sophos/Cyberoam mode=192 live heartbeat so the campus firewall
-    does not time out your active session and trigger a Windows disconnect.
-    """
+    """Sends Sophos/Cyberoam mode=192 live heartbeat so campus firewall doesn't drop session."""
     username = (username or "").strip()
     if not username:
         return False
@@ -408,7 +456,7 @@ def send_portal_keepalive(username, ssid=""):
         "producttype": "0",
     }
     for sc in (scheme, "https" if scheme == "http" else "http"):
-        ok, body = _portal_get_target(sc, host, port, "live", params, timeout=2.0)
+        ok, body = _portal_get_target(sc, host, port, "live", params, timeout=1.8)
         if ok:
             low = body.lower()
             if "<ack>ack</ack>" in low or ">ack<" in low:
@@ -420,11 +468,12 @@ def send_portal_keepalive(username, ssid=""):
 
 
 def check_wifi_status(preferred_label="Auto"):
-    info = get_wifi_interface_info()
+    info = get_wifi_interface_info(fresh=True)
     if not info["connected"]:
         return {
             "state": "offline",
-            "label": "Disconnected",
+            "label": "Connecting..." if info["state"] in ("associating", "authenticating", "discovering") else "Disconnected",
+            "adapter_state": info["state"],
             "on_campus": False,
             "network_name": "Offline",
             "connected_ssid": "",
@@ -435,12 +484,14 @@ def check_wifi_status(preferred_label="Auto"):
 
     ssid = info["ssid"]
     signal = info["signal"]
-    on_campus = _is_campus_ssid(ssid)
-    ip, _ = _get_wifi_ip_and_gateway(info["interface"])
+    on_campus = is_campus_ssid(ssid)
+
+    ip, _ = _get_wifi_ip_and_gateway(info["interface"], need_gateway=False)
     if not ip:
         return {
             "state": "login_needed" if on_campus else "offline",
             "label": "Getting IP..." if on_campus else "No IP",
+            "adapter_state": info["state"],
             "on_campus": on_campus,
             "network_name": ssid,
             "connected_ssid": ssid,
@@ -449,42 +500,56 @@ def check_wifi_status(preferred_label="Auto"):
             "portal_host": f"{PORTAL_HOST}:{PORTAL_PORT}",
         }
 
-    online = _has_internet(timeout=2.2)
-
-    if online:
-        # Confirm Windows did not drop Wi-Fi while probing
-        if not get_wifi_interface_info()["connected"]:
-            return {
-                "state": "offline",
-                "label": "Disconnected",
-                "on_campus": False,
-                "network_name": "Offline",
-                "connected_ssid": "",
-                "signal": "",
-                "ping_ms": None,
-                "portal_host": f"{PORTAL_HOST}:{PORTAL_PORT}",
-            }
-        ping_ms = _best_internet_ping_ms()
+    # Ultra-fast TLS check first (~60ms); falls back to full parallel probe only if needed
+    fast_ms = _fast_tls_ping("1.1.1.1", timeout=0.55)
+    if fast_ms is not None:
         label = f"{ssid} Active" if on_campus else "Online"
         return {
             "state": "connected",
             "label": label,
+            "adapter_state": info["state"],
             "on_campus": on_campus,
             "network_name": ssid,
             "connected_ssid": ssid,
             "signal": signal,
-            "ping_ms": ping_ms,
+            "ping_ms": fast_ms,
             "portal_host": f"{PORTAL_HOST}:{PORTAL_PORT}",
         }
 
-    portal_ping = _tcp_ping_ms(PORTAL_HOST, PORTAL_PORT, timeout=1.0)
-    if portal_ping is not None:
-        on_campus = True
+    online, probe_ms = _has_internet_with_ping(timeout=1.6)
+    if online:
+        label = f"{ssid} Active" if on_campus else "Online"
+        return {
+            "state": "connected",
+            "label": label,
+            "adapter_state": info["state"],
+            "on_campus": on_campus,
+            "network_name": ssid,
+            "connected_ssid": ssid,
+            "signal": signal,
+            "ping_ms": probe_ms,
+            "portal_host": f"{PORTAL_HOST}:{PORTAL_PORT}",
+        }
+
+    portal_ping = _tcp_ping_ms(PORTAL_HOST, PORTAL_PORT, timeout=0.75)
+    if portal_ping is not None and on_campus:
+        return {
+            "state": "login_needed",
+            "label": "Login Needed",
+            "adapter_state": info["state"],
+            "on_campus": True,
+            "network_name": ssid,
+            "connected_ssid": ssid,
+            "signal": signal,
+            "ping_ms": portal_ping,
+            "portal_host": f"{PORTAL_HOST}:{PORTAL_PORT}",
+        }
 
     if on_campus:
         return {
             "state": "login_needed",
             "label": "Login Needed",
+            "adapter_state": info["state"],
             "on_campus": True,
             "network_name": ssid,
             "connected_ssid": ssid,
@@ -496,6 +561,7 @@ def check_wifi_status(preferred_label="Auto"):
     return {
         "state": "offline",
         "label": "No Internet",
+        "adapter_state": info["state"],
         "on_campus": False,
         "network_name": ssid,
         "connected_ssid": ssid,
@@ -505,11 +571,11 @@ def check_wifi_status(preferred_label="Auto"):
     }
 
 
-def _associate_ssid(target_ssid, timeout=7.0):
+def _associate_ssid(target_ssid, timeout=6.5):
     target = canonical_ssid(target_ssid)
-    info = get_wifi_interface_info()
+    info = get_wifi_interface_info(fresh=True)
     if info["connected"] and info["ssid"] == target:
-        _wait_for_wifi_ip(info["interface"], timeout=3.0)
+        _wait_for_wifi_ip(info["interface"], timeout=2.5)
         return True, ""
 
     real_profile = _resolve_windows_profile(target)
@@ -528,43 +594,43 @@ def _associate_ssid(target_ssid, timeout=7.0):
 
     deadline = time.time() + timeout
     while time.time() < deadline:
-        time.sleep(0.3)
-        cur = get_wifi_interface_info()
+        time.sleep(0.25)
+        cur = get_wifi_interface_info(fresh=True)
         if cur["connected"] and cur["ssid"] == target:
-            # Wait briefly for DHCP to finish assigning an IPv4 address
-            ip, _ = _wait_for_wifi_ip(cur["interface"], timeout=4.0)
-            if ip and get_wifi_interface_info()["connected"]:
+            ip, _ = _wait_for_wifi_ip(cur["interface"], timeout=3.5)
+            if ip and get_wifi_interface_info(fresh=True)["connected"]:
                 return True, ""
     return False, f"Could not stay connected to '{target}'. Check Windows Wi-Fi range or saved profile."
 
 
 def _authenticate_portal(username, password, target):
-    """Authenticates with 172.16.0.20:8090 and verifies Windows stayed connected."""
-    info = get_wifi_interface_info()
+    """Authenticates with 172.16.0.20:8090 immediately (before Windows NCSI launches Chrome)."""
+    info = get_wifi_interface_info(fresh=True)
     if not info["connected"]:
         return False, f"Windows disconnected from {target} before login."
 
-    _wait_for_wifi_ip(info["interface"], timeout=3.5)
+    _wait_for_wifi_ip(info["interface"], timeout=3.0)
 
-    if _has_internet(timeout=1.4):
+    # Fast 450ms check: if already online, skip portal login and send keepalive
+    if _fast_tls_ping("1.1.1.1", timeout=0.45) is not None:
         send_portal_keepalive(username, target)
         return True, f"Connected to {target}!"
 
     scheme, host, port = _portal_cache.get(target, ("http", PORTAL_HOST, PORTAL_PORT))
 
     portal_up = False
-    deadline = time.time() + 3.0
+    deadline = time.time() + 2.5
     while time.time() < deadline:
-        if _tcp_ping_ms(host, port, timeout=0.6) is not None:
+        if _tcp_ping_ms(host, port, timeout=0.5) is not None:
             portal_up = True
             break
-        time.sleep(0.25)
+        time.sleep(0.2)
 
     if not portal_up:
-        if _has_internet(timeout=1.5):
+        if _has_internet(timeout=1.2):
             return True, f"Connected to {target}!"
-        _, gw = _get_wifi_ip_and_gateway(info["interface"])
-        if gw and gw != host and _tcp_ping_ms(gw, PORTAL_PORT, timeout=0.6) is not None:
+        _, gw = _get_wifi_ip_and_gateway(info["interface"], need_gateway=True)
+        if gw and gw != host and _tcp_ping_ms(gw, PORTAL_PORT, timeout=0.5) is not None:
             host = gw
             portal_up = True
 
@@ -581,27 +647,27 @@ def _authenticate_portal(username, password, target):
 
     last_msg = ""
     for sc in (scheme, "https" if scheme == "http" else "http"):
-        ok, body = _portal_post_target(sc, host, port, "login.xml", payload, timeout=2.8)
+        ok, body = _portal_post_target(sc, host, port, "login.xml", payload, timeout=2.5)
         if not ok:
             continue
         _portal_cache[target] = (sc, host, port)
         status, portal_msg = _parse_portal_xml(body)
         if status == "LIVE":
-            if not get_wifi_interface_info()["connected"]:
+            if not get_wifi_interface_info(fresh=True)["connected"]:
                 return False, f"Windows dropped {target} right after login."
             return True, f"Connected to {target}!"
         if portal_msg:
             last_msg = re.sub(r"\s+", " ", portal_msg).strip()
             break
 
-    if get_wifi_interface_info()["connected"] and _has_internet(timeout=1.5):
+    if get_wifi_interface_info(fresh=True)["connected"] and _has_internet(timeout=1.2):
         return True, f"Connected to {target}!"
 
     return False, last_msg or f"Portal login rejected on {target}. Check credentials or device limit."
 
 
 def connect_best_wifi(username, password, target_ssid="Auto", force_switch=False):
-    """Connects cleanly under a single adapter lock so concurrent threads never drop Windows Wi-Fi."""
+    """Connects cleanly under a single adapter lock without unnecessary SSID hopping."""
     username = (username or "").strip()
     password = password or ""
     if not username or not password:
@@ -609,9 +675,14 @@ def connect_best_wifi(username, password, target_ssid="Auto", force_switch=False
 
     with WIFI_ADAPTER_LOCK:
         want = canonical_ssid(target_ssid)
-        candidates = pick_best_campus_ssid() if want == "Auto" else [want]
+        if want == "Auto":
+            candidates = pick_best_campus_ssid(prefer_current=not force_switch)
+        elif want in CAMPUS_SSIDS:
+            candidates = [want]
+        else:
+            candidates = pick_best_campus_ssid(prefer_current=True)
 
-        info = get_wifi_interface_info()
+        info = get_wifi_interface_info(fresh=True)
         last_err = "Could not connect to campus Wi-Fi."
 
         for idx, net in enumerate(candidates):
@@ -625,7 +696,7 @@ def connect_best_wifi(username, password, target_ssid="Auto", force_switch=False
                 if not ok_assoc:
                     last_err = err
                     continue
-                info = get_wifi_interface_info()
+                info = get_wifi_interface_info(fresh=True)
 
             ok_auth, msg = _authenticate_portal(username, password, net)
             if ok_auth:
@@ -645,9 +716,9 @@ def connect_wifi(username, password, target_ssid="Auto", force_switch=False):
 
 
 def disconnect_wifi(username="", extra_usernames=None):
-    """Logs out from the Sophos portal (freeing your device slot), then disconnects Windows Wi-Fi."""
+    """Logs out from Sophos portal (freeing device slot), then disconnects Windows Wi-Fi."""
     with WIFI_ADAPTER_LOCK:
-        info = get_wifi_interface_info()
+        info = get_wifi_interface_info(fresh=True)
         cur_ssid = info["ssid"] if info["connected"] else ""
 
         usernames = []
@@ -658,7 +729,7 @@ def disconnect_wifi(username="", extra_usernames=None):
 
         portal_logged_out = False
         scheme, host, port = _portal_cache.get(cur_ssid, ("http", PORTAL_HOST, PORTAL_PORT))
-        if _tcp_ping_ms(host, port, timeout=0.8) is not None:
+        if is_campus_ssid(cur_ssid) and _tcp_ping_ms(host, port, timeout=0.7) is not None:
             for u in (usernames or [""]):
                 payload = {
                     "mode": "193",
@@ -666,9 +737,9 @@ def disconnect_wifi(username="", extra_usernames=None):
                     "a": str(int(time.time() * 1000)),
                     "producttype": "0",
                 }
-                ok, body = _portal_post_target(scheme, host, port, "logout.xml", payload, timeout=2.0)
+                ok, body = _portal_post_target(scheme, host, port, "logout.xml", payload, timeout=1.8)
                 if not ok:
-                    ok, body = _portal_post_target(scheme, host, port, "login.xml", payload, timeout=2.0)
+                    ok, body = _portal_post_target(scheme, host, port, "login.xml", payload, timeout=1.8)
                 if ok:
                     st, msg = _parse_portal_xml(body)
                     if st == "LOGIN" or "signed out" in msg.lower() or "logged out" in msg.lower() or "logout" in body.lower():
@@ -679,19 +750,19 @@ def disconnect_wifi(username="", extra_usernames=None):
 
         deadline = time.time() + 2.5
         while time.time() < deadline:
-            if not get_wifi_interface_info()["connected"]:
+            if not get_wifi_interface_info(fresh=True)["connected"]:
                 break
             time.sleep(0.2)
 
-        if not get_wifi_interface_info()["connected"]:
+        if not get_wifi_interface_info(fresh=True)["connected"]:
             return True, "Logged out of portal & disconnected Wi-Fi." if portal_logged_out else "Disconnected from Wi-Fi."
         if portal_logged_out:
             return True, "Logged out of campus portal."
         return False, "Could not disconnect Wi-Fi. Check your Windows Wi-Fi adapter."
 
 
-def run_speed_test(duration=2.5):
-    """Proxy-safe download throughput test with automatic fallback if Cloudflare is blocked."""
+def run_speed_test(duration=2.2):
+    """Proxy-safe download throughput test with automatic fallback."""
     ping_ms = _best_internet_ping_ms()
     urls = (
         "https://speed.cloudflare.com/__down?bytes=6000000",
@@ -703,7 +774,7 @@ def run_speed_test(duration=2.5):
         t0 = time.perf_counter()
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with _NO_PROXY_OPENER.open(req, timeout=3.5) as resp:
+            with _NO_PROXY_OPENER.open(req, timeout=3.2) as resp:
                 while True:
                     chunk = resp.read(65536)
                     if not chunk:
@@ -723,15 +794,19 @@ def run_speed_test(duration=2.5):
 
 
 def smart_switch_by_speed(username, password, preferred_net="Auto", min_speed_mbps=3.0, force_compare=False):
-    """
-    Compares Rajagiri vs Rajagiri 2 safely:
-    - Never disconnects if the user locked a specific SSID (unless manually clicking Best Net).
-    - Never disconnects if the speed test server is unreachable while internet still works.
-    - Requires a clear speed gain (+1.0 Mbps & 25% faster) to avoid bouncing back and forth.
-    """
+    """Compares Rajagiri vs Rajagiri 2 safely without interrupting non-campus or locked Wi-Fi."""
     with WIFI_ADAPTER_LOCK:
         pref = canonical_ssid(preferred_net)
-        info = get_wifi_interface_info()
+        info = get_wifi_interface_info(fresh=True)
+
+        if not force_compare and info["connected"] and not is_campus_ssid(info["ssid"]):
+            return {
+                "ok": True,
+                "switched": False,
+                "active_network": info["ssid"],
+                "mbps": 0.0,
+                "message": f"On non-campus Wi-Fi ({info['ssid']}); Auto-Switch skipped.",
+            }
 
         if not force_compare and pref in CAMPUS_SSIDS:
             return {
@@ -742,7 +817,7 @@ def smart_switch_by_speed(username, password, preferred_net="Auto", min_speed_mb
                 "message": f"Locked to {pref} (Auto-Switch only runs in Auto mode).",
             }
 
-        ranked = pick_best_campus_ssid()
+        ranked = pick_best_campus_ssid(prefer_current=True)
         cur_net = pref if pref in CAMPUS_SSIDS else (ranked[0] if ranked else "Rajagiri")
         if info["connected"] and info["ssid"] in CAMPUS_SSIDS:
             cur_net = info["ssid"]
@@ -764,8 +839,7 @@ def smart_switch_by_speed(username, password, preferred_net="Auto", min_speed_mb
 
         ok_spd, cur_mbps, _, _ = run_speed_test(duration=2.0)
         if not ok_spd:
-            # Speed test endpoint timed out — do NOT disconnect a working Wi-Fi connection!
-            if not force_compare and _has_internet(timeout=1.5):
+            if not force_compare and _has_internet(timeout=1.4):
                 return {
                     "ok": True,
                     "switched": False,

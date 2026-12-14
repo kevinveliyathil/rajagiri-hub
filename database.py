@@ -23,6 +23,10 @@ _DPAPI_ENTROPY = b"RajagiriHub::Vault::DPAPI::v1"
 _CRYPTPROTECT_UI_FORBIDDEN = 0x01
 _DB_LOCK = threading.RLock()
 
+# Thread-safe in-memory caches so startup doesn't repeat ~20 SQLite + DPAPI decrypt calls
+_CRED_CACHE = None
+_SETTINGS_CACHE = None
+
 
 # ---------------- Windows DPAPI Encryption (Zero External Dependencies) ----------------
 
@@ -147,11 +151,12 @@ def _dpapi_decrypt(stored: str) -> str:
 def _connect():
     conn = sqlite3.connect(DB_NAME, timeout=10.0)
     conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
     return conn
 
 
 def _secure_delete_file(path: str):
-    """Overwrites a legacy plaintext DB file with zeros before removing it."""
     try:
         size = os.path.getsize(path)
         if size > 0:
@@ -169,12 +174,10 @@ def _secure_delete_file(path: str):
 
 
 def _migrate_legacy_db():
-    """Moves hub.db out of the code folder into %LOCALAPPDATA%\\RajagiriHub\\hub.db."""
     if os.path.abspath(LEGACY_DB_NAME) == os.path.abspath(DB_NAME):
         return
     if os.path.isfile(LEGACY_DB_NAME) and not os.path.exists(DB_NAME):
         shutil.copy2(LEGACY_DB_NAME, DB_NAME)
-        # Verify copied database opens cleanly before wiping the old plaintext copy
         conn = _connect()
         conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         conn.close()
@@ -182,7 +185,6 @@ def _migrate_legacy_db():
 
 
 def _encrypt_existing_rows(conn):
-    """Upgrades any legacy plaintext credential rows in SQLite to DPAPI encryption in place."""
     if not _dpapi_available():
         return
     c = conn.cursor()
@@ -204,13 +206,38 @@ def _encrypt_existing_rows(conn):
             changed = True
     if changed:
         conn.commit()
-        # Reclaim pages that previously held plaintext strings
         conn.execute("VACUUM")
+
+
+def _load_cred_cache():
+    global _CRED_CACHE
+    if _CRED_CACHE is not None:
+        return _CRED_CACHE
+    conn = _connect()
+    rows = conn.execute("SELECT service, username, password FROM credentials").fetchall()
+    conn.close()
+    _CRED_CACHE = {
+        svc: {"username": _dpapi_decrypt(u), "password": _dpapi_decrypt(p)}
+        for svc, u, p in rows
+    }
+    return _CRED_CACHE
+
+
+def _load_settings_cache():
+    global _SETTINGS_CACHE
+    if _SETTINGS_CACHE is not None:
+        return _SETTINGS_CACHE
+    conn = _connect()
+    rows = conn.execute("SELECT key, value FROM settings").fetchall()
+    conn.close()
+    _SETTINGS_CACHE = {k: v for k, v in rows}
+    return _SETTINGS_CACHE
 
 
 # ---------------- Core Database Initialization & Credentials ----------------
 
 def init_db():
+    global _CRED_CACHE, _SETTINGS_CACHE
     with _DB_LOCK:
         _migrate_legacy_db()
         conn = _connect()
@@ -241,71 +268,60 @@ def init_db():
         conn.commit()
         _encrypt_existing_rows(conn)
         conn.close()
+        _CRED_CACHE = None
+        _SETTINGS_CACHE = None
 
 
 def save_cred(service, username, password):
     with _DB_LOCK:
-        enc_u = _dpapi_encrypt((username or "").strip())
-        enc_p = _dpapi_encrypt(password or "")
+        clean_u = (username or "").strip()
+        clean_p = password or ""
+        enc_u = _dpapi_encrypt(clean_u)
+        enc_p = _dpapi_encrypt(clean_p)
         conn = _connect()
-        c = conn.cursor()
-        c.execute("""
+        conn.execute("""
             INSERT INTO credentials (service, username, password)
             VALUES (?, ?, ?)
             ON CONFLICT(service) DO UPDATE SET username=excluded.username, password=excluded.password
         """, (service, enc_u, enc_p))
         conn.commit()
         conn.close()
+        cache = _load_cred_cache()
+        cache[service] = {"username": clean_u, "password": clean_p}
 
 
 def get_cred(service):
     with _DB_LOCK:
-        conn = _connect()
-        c = conn.cursor()
-        c.execute("SELECT username, password FROM credentials WHERE service = ?", (service,))
-        row = c.fetchone()
-        conn.close()
-        if not row:
+        entry = _load_cred_cache().get(service)
+        if not entry:
             return {"username": "", "password": ""}
-        return {
-            "username": _dpapi_decrypt(row[0]),
-            "password": _dpapi_decrypt(row[1]),
-        }
+        return dict(entry)
 
 
 def get_all_usernames():
     with _DB_LOCK:
-        conn = _connect()
-        c = conn.cursor()
-        c.execute("SELECT service, username FROM credentials")
-        rows = c.fetchall()
-        conn.close()
-        return {row[0]: _dpapi_decrypt(row[1]) for row in rows}
+        return {svc: val["username"] for svc, val in _load_cred_cache().items()}
 
 
 def get_saved_status():
     with _DB_LOCK:
-        conn = _connect()
-        c = conn.cursor()
-        c.execute("SELECT service, username, password FROM credentials")
-        rows = c.fetchall()
-        conn.close()
         status = {}
-        for service, u, p in rows:
-            dec_u = _dpapi_decrypt(u)
-            dec_p = _dpapi_decrypt(p)
+        for service, val in _load_cred_cache().items():
+            dec_u = val["username"]
+            dec_p = val["password"]
             status[service] = bool(dec_u) if service == "mail" else bool(dec_u and dec_p)
         return status
 
 
 def wipe_all_credentials():
-    """Deletes all saved credentials and compacts SQLite pages."""
+    global _CRED_CACHE
     with _DB_LOCK:
         conn = _connect()
         conn.execute("DELETE FROM credentials")
         conn.commit()
         conn.execute("VACUUM")
         conn.close()
+        _CRED_CACHE = {}
 
 
 def get_vault_security_status():
@@ -355,35 +371,26 @@ def clear_vault_pin():
 
 def set_setting(key, value):
     with _DB_LOCK:
+        val_str = str(value)
         conn = _connect()
-        c = conn.cursor()
-        c.execute("""
+        conn.execute("""
             INSERT INTO settings (key, value)
             VALUES (?, ?)
             ON CONFLICT(key) DO UPDATE SET value=excluded.value
-        """, (key, str(value)))
+        """, (key, val_str))
         conn.commit()
         conn.close()
+        _load_settings_cache()[key] = val_str
 
 
 def get_setting(key, default=""):
     with _DB_LOCK:
-        conn = _connect()
-        c = conn.cursor()
-        c.execute("SELECT value FROM settings WHERE key = ?", (key,))
-        row = c.fetchone()
-        conn.close()
-        return row[0] if row else default
+        return _load_settings_cache().get(key, default)
 
 
 def get_all_settings():
     with _DB_LOCK:
-        conn = _connect()
-        c = conn.cursor()
-        c.execute("SELECT key, value FROM settings")
-        rows = c.fetchall()
-        conn.close()
-    data = {row[0]: row[1] for row in rows}
+        data = dict(_load_settings_cache())
     campus = data.get("campus_ssid", "Auto")
     if campus == "Rajagiri2":
         campus = "Rajagiri 2"
@@ -463,13 +470,11 @@ def save_timetable(data):
 def get_calendar_events():
     with _DB_LOCK:
         conn = _connect()
-        c = conn.cursor()
-        c.execute("""
+        rows = conn.execute("""
             SELECT id, title, event_date, event_time, category, notes
             FROM calendar_events
             ORDER BY event_date ASC, event_time ASC, id ASC
-        """)
-        rows = c.fetchall()
+        """).fetchall()
         conn.close()
     return [
         {
@@ -490,8 +495,7 @@ def add_calendar_event(title, event_date, event_time="", category="event", notes
         category = "event"
     with _DB_LOCK:
         conn = _connect()
-        c = conn.cursor()
-        c.execute(
+        conn.execute(
             "INSERT INTO calendar_events (title, event_date, event_time, category, notes) VALUES (?, ?, ?, ?, ?)",
             (title[:80], event_date[:10], event_time[:5], category, notes[:160]),
         )
@@ -503,8 +507,7 @@ def add_calendar_event(title, event_date, event_time="", category="event", notes
 def delete_calendar_event(event_id):
     with _DB_LOCK:
         conn = _connect()
-        c = conn.cursor()
-        c.execute("DELETE FROM calendar_events WHERE id = ?", (event_id,))
+        conn.execute("DELETE FROM calendar_events WHERE id = ?", (event_id,))
         conn.commit()
         conn.close()
     return get_calendar_events()
