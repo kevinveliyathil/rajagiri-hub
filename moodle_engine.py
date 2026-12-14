@@ -1,4 +1,5 @@
 import hashlib
+import html as html_lib
 import http.cookiejar
 import json
 import mimetypes
@@ -13,9 +14,7 @@ import urllib.request
 from datetime import datetime
 from html.parser import HTMLParser
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or BASE_DIR, "RajagiriHub")
-os.makedirs(DATA_DIR, exist_ok=True)
+from database import DATA_DIR
 
 _DOCS_DIR = os.path.join(os.path.expanduser("~"), "Documents")
 NOTES_ROOT = os.path.join(_DOCS_DIR if os.path.isdir(_DOCS_DIR) else DATA_DIR, "RajagiriNotes", "Sem2")
@@ -35,24 +34,35 @@ _sync_lock = threading.Lock()
 _session_lock = threading.Lock()
 _last_sync_ts = 0.0
 _SSL_CTX = ssl._create_unverified_context()
-_session_state = {"opener": None, "sesskey": "", "username": "", "pw_hash": "", "ts": 0.0}
+_session_state = {"opener": None, "sesskey": "", "username": "", "pw_hash": "", "ts": 0.0, "cj": None}
 
 # Filter strictly to PG First Year MCA Sem 2 timetable subjects
 _SEM1_EXCLUDE_RE = re.compile(
-    r"\b(mca\s*10\d|sem\s*1|s1|first\s+sem|dbms|database\s+management|data\s+structure|"
+    r"(?:\b|2\d)(mca\s*[-_]?10\d|sem\s*1|s1|first\s+sem)\b|"
+    r"\b(dbms|database\s+management|data\s+structure|"
     r"operating\s+system|computer\s+network|pscm|digital\s+fundamental|c\s+programming)\b",
     re.I,
 )
 _SEM2_NAME_RE = re.compile(
-    r"\b(mca\s*20[1-6]|operations\s+research|java\s+programming|agile\s+development|"
+    r"(?:\b|2\d)(mca\s*[-_]?20[1-6]|sem\s*2|s2|second\s+sem)\b|"
+    r"\b(operations\s+research|java\s+programming|agile\s+development|"
     r"design\s+and\s+analysis|algorithms|artificial\s+intelligence|gen\s*ai|full\s*stack|"
-    r"cstar|cscstar|aptitude|csaddapt|sem\s*2|s2|second\s+sem)\b",
+    r"cstar|cscstar|aptitude|csaddapt)\b",
     re.I,
 )
-_SEM2_CODE_RE = re.compile(r"\b(FSD|DAA|JP|AD|AI|OR|CSTAR|SLL)\b")
+_SEM2_CODE_RE = re.compile(r"\b(FSD|DAA|JP|AD|AI|OR|CSTAR|SLL)\b", re.I)
 
-_VIDEO_EXTS = {"MP4", "WEBM", "MKV", "MOV", "M4V", "AVI"}
-_VIDEO_TITLE_RE = re.compile(r"\b(video|recording|recorded|lecture\s*video|class\s*recording|youtube|vimeo|mp4|webm)\b", re.I)
+_VIDEO_EXTS = {"MP4", "WEBM", "MKV", "MOV", "M4V", "AVI", "OGV"}
+_VIDEO_MIME_MAP = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".ogv": "video/ogg",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+}
+_VIDEO_TITLE_RE = re.compile(r"\b(video|recording|recorded|lecture\s*video|class\s*recording|youtube|vimeo|mp4|webm|mkv|stream)\b", re.I)
 
 
 def _is_sem2_course(name="", code="", visible=True):
@@ -79,17 +89,39 @@ def _safe_fs_name(name, fallback="Item", max_len=64):
     return (cleaned[:max_len].strip(" .") or fallback)
 
 
+def _strip_forcedownload(url):
+    """Removes forcedownload=1 from Moodle pluginfile URLs so videos stream inline."""
+    u = (url or "").strip()
+    if not u or "forcedownload=" not in u.lower():
+        return u
+    parsed = urllib.parse.urlparse(u)
+    q = [(k, v) for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True) if k.lower() != "forcedownload"]
+    return urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(q)))
+
+
+def infer_video_mime(url="", content_type=""):
+    ctype = (content_type or "").split(";")[0].strip().lower()
+    if ctype.startswith("video/"):
+        return ctype
+    path_low = urllib.parse.urlparse(url or "").path.lower()
+    for ext, mime in _VIDEO_MIME_MAP.items():
+        if path_low.endswith(ext):
+            return mime
+    return "video/mp4"
+
+
 def _extract_video_embed(url):
     u = (url or "").strip()
     if not u:
         return None
+    low = u.lower()
 
-    m = re.search(r"(?:youtube\.com/(?:watch\?v=|embed/|shorts/|live/)|youtu\.be/)([A-Za-z0-9_-]{11})", u)
+    m = re.search(r"(?:youtube(?:-nocookie)?\.com/(?:watch\?(?:[^#]*&)?v=|embed/|shorts/|live/)|youtu\.be/)([A-Za-z0-9_-]{11})", u)
     if m:
         vid = m.group(1)
-        return {"kind": "iframe", "provider": "YouTube", "embed_url": f"https://www.youtube.com/embed/{vid}?rel=0", "external_url": u}
+        return {"kind": "iframe", "provider": "YouTube", "embed_url": f"https://www.youtube.com/embed/{vid}?rel=0&playsinline=1", "external_url": u}
 
-    m = re.search(r"drive\.google\.com/(?:file/d/|open\?id=)([A-Za-z0-9_-]{15,})", u)
+    m = re.search(r"drive\.google\.com/(?:file/d/|open\?(?:[^#]*&)?id=|uc\?(?:[^#]*&)?id=)([A-Za-z0-9_-]{15,})", u)
     if m:
         fid = m.group(1)
         return {"kind": "iframe", "provider": "Google Drive", "embed_url": f"https://drive.google.com/file/d/{fid}/preview", "external_url": u}
@@ -99,8 +131,22 @@ def _extract_video_embed(url):
         return {"kind": "iframe", "provider": "Vimeo", "embed_url": f"https://player.vimeo.com/video/{m.group(1)}", "external_url": u}
 
     path_low = urllib.parse.urlparse(u).path.lower()
-    if any(path_low.endswith(ext) for ext in (".mp4", ".webm", ".mov", ".m4v", ".ogv")):
-        return {"kind": "video", "provider": "Direct Video", "raw_url": u, "external_url": u}
+    if any(path_low.endswith(ext) for ext in _VIDEO_MIME_MAP):
+        clean_u = _strip_forcedownload(u) if u.startswith(MOODLE_BASE) else u
+        return {"kind": "video", "provider": "Direct Video", "raw_url": clean_u, "external_url": u}
+
+    for host_key, label in (
+        ("sharepoint.com", "SharePoint"),
+        ("onedrive.live.com", "OneDrive"),
+        ("1drv.ms", "OneDrive"),
+        ("stream.microsoft.com", "Microsoft Stream"),
+        ("web.microsoftstream.com", "Microsoft Stream"),
+        ("teams.microsoft.com", "Microsoft Teams"),
+        ("zoom.us", "Zoom"),
+        ("panopto", "Panopto"),
+    ):
+        if host_key in low:
+            return {"kind": "external", "provider": label, "external_url": u}
 
     return None
 
@@ -147,6 +193,61 @@ def _record_download(item_key, local_path):
     _save_json_file(DOWNLOADS_FILE, dmap)
 
 
+def get_recent_downloads(limit=20):
+    items = []
+    seen = set()
+    try:
+        if os.path.isdir(NOTES_ROOT):
+            for root, _dirs, files in os.walk(NOTES_ROOT):
+                rel_course = os.path.relpath(root, NOTES_ROOT).split(os.sep)[0]
+                course_label = "Notes" if rel_course == "." else rel_course
+                for fn in files:
+                    fp = os.path.abspath(os.path.join(root, fn))
+                    if fp in seen:
+                        continue
+                    seen.add(fp)
+                    try:
+                        st = os.stat(fp)
+                        ext = os.path.splitext(fn)[1].lstrip(".").upper()[:6] or "FILE"
+                        items.append({
+                            "name": fn,
+                            "course": course_label,
+                            "ext": ext,
+                            "local_path": fp,
+                            "size_kb": max(1, round(st.st_size / 1024)),
+                            "mtime": st.st_mtime,
+                            "modified_label": datetime.fromtimestamp(st.st_mtime).strftime("%d %b, %I:%M %p").lstrip("0"),
+                        })
+                    except Exception:
+                        continue
+    except Exception:
+        pass
+    for _k, fp in (get_downloads_map() or {}).items():
+        if not fp:
+            continue
+        ap = os.path.abspath(fp)
+        if ap in seen or not os.path.isfile(ap) or not is_safe_notes_path(ap):
+            continue
+        seen.add(ap)
+        try:
+            st = os.stat(ap)
+            fn = os.path.basename(ap)
+            ext = os.path.splitext(fn)[1].lstrip(".").upper()[:6] or "FILE"
+            items.append({
+                "name": fn,
+                "course": os.path.basename(os.path.dirname(ap)) or "Notes",
+                "ext": ext,
+                "local_path": ap,
+                "size_kb": max(1, round(st.st_size / 1024)),
+                "mtime": st.st_mtime,
+                "modified_label": datetime.fromtimestamp(st.st_mtime).strftime("%d %b, %I:%M %p").lstrip("0"),
+            })
+        except Exception:
+            continue
+    items.sort(key=lambda x: x.get("mtime", 0), reverse=True)
+    return items[:max(1, int(limit))]
+
+
 def get_subject_notes_folder(course_name):
     folder = os.path.join(NOTES_ROOT, _safe_fs_name(course_name, "Course"))
     os.makedirs(folder, exist_ok=True)
@@ -162,22 +263,22 @@ def is_safe_notes_path(path):
         return False
 
 
-def get_moodle_cache():
+def get_moodle_cache(course_filter="sem2"):
     default_data = {"deadlines": [], "courses": [], "last_synced": ""}
     raw = _load_json_file(CACHE_FILE, {})
     if not raw:
         return default_data
     raw_courses = _clean_list(raw.get("courses", []))
-    sem2_courses = []
+    filtered_courses = []
     for c in raw_courses:
-        if _is_sem2_course(c.get("name", ""), c.get("code", "")):
+        if course_filter == "all" or _is_sem2_course(c.get("name", ""), c.get("code", "")):
             entry = dict(c)
             if not entry.get("id"):
                 entry["id"] = _extract_course_id(entry.get("url", ""))
-            sem2_courses.append(entry)
+            filtered_courses.append(entry)
     return {
         "deadlines": _clean_list(raw.get("deadlines", [])),
-        "courses": sem2_courses,
+        "courses": filtered_courses,
         "last_synced": str(raw.get("last_synced", "")),
     }
 
@@ -332,6 +433,22 @@ class _MoodleCourseHTMLParser(HTMLParser):
                     "downloadable": src.startswith(MOODLE_BASE),
                 })
 
+        if t == "video" and (attr.get("data-setup") or attr.get("data-setup-lazy")):
+            raw_setup = attr.get("data-setup") or attr.get("data-setup-lazy") or ""
+            for m_u in re.finditer(r'"src"\s*:\s*"([^"]+)"', html_lib.unescape(raw_setup)):
+                src = urllib.parse.urljoin(MOODLE_BASE, m_u.group(1).replace("\\/", "/").strip())
+                if src and src not in self._embedded_seen:
+                    self._embedded_seen.add(src)
+                    self._sec["items"].append({
+                        "id": f"vid_{len(self._embedded_seen)}",
+                        "modname": "video",
+                        "name": (attr.get("title") or "Class Video")[:80],
+                        "url": src,
+                        "ext": "VIDEO",
+                        "is_video": True,
+                        "downloadable": src.startswith(MOODLE_BASE),
+                    })
+
         if self._act is not None:
             if "instancename" in cls:
                 self._in_inst_name += 1
@@ -448,6 +565,7 @@ class _MoodleCourseHTMLParser(HTMLParser):
 
         is_video = (
             ext in _VIDEO_EXTS
+            or mod == "bigbluebuttonbn"
             or bool(_extract_video_embed(act["url"]))
             or (mod in ("url", "page", "resource", "lti") and bool(_VIDEO_TITLE_RE.search(act["name"])))
         )
@@ -604,7 +722,7 @@ def _get_session(username, password, force_login=False):
         p_land = _FormParser()
         p_land.feed(land_html)
         if _find_login_form(p_land.forms) or "loginerrormessage" in land_html.lower():
-            _session_state.update({"opener": None, "sesskey": "", "username": "", "pw_hash": "", "ts": 0.0})
+            _session_state.update({"opener": None, "sesskey": "", "username": "", "pw_hash": "", "ts": 0.0, "cj": None})
             return None, "", "Moodle login rejected. Check LMS credentials in the Vault."
 
         sesskey = _extract_sesskey(land_html)
@@ -616,8 +734,19 @@ def _get_session(username, password, force_login=False):
             _save_json_file(DEBUG_FILE, {"land_url": land_url, "snippet": land_html[:2000]})
             return None, "", "Signed into Moodle, but couldn't read session key."
 
-        _session_state.update({"opener": opener, "sesskey": sesskey, "username": username, "pw_hash": pw_h, "ts": time.time()})
+        _session_state.update({"opener": opener, "sesskey": sesskey, "username": username, "pw_hash": pw_h, "ts": time.time(), "cj": cj})
         return opener, sesskey, ""
+
+
+def get_session_cookies(username=""):
+    """Returns cached Moodle session cookies without blocking on network."""
+    with _session_lock:
+        cj = _session_state.get("cj")
+        if cj is None or (_session_state.get("username") and username and _session_state["username"] != username.strip()):
+            return []
+        if time.time() - _session_state.get("ts", 0.0) >= 900:
+            return []
+        return list(cj)
 
 
 def _ajax_needs_relogin(ajax_res):
@@ -634,10 +763,17 @@ def _ajax_needs_relogin(ajax_res):
 
 # ---------------- Pure-HTTP Moodle Dashboard Sync ----------------
 
-def sync_moodle_http(username, password, force=False):
+def test_moodle_login(username, password):
+    _, _, err = _get_session(username, password, force_login=True)
+    if err:
+        return False, err
+    return True, "Moodle LMS login verified!"
+
+
+def sync_moodle_http(username, password, force=False, course_filter="sem2"):
     """Pure-HTTP Moodle sync: reuses cached session (1 AJAX call) and re-logs in only on session expiry."""
     global _last_sync_ts
-    cached = get_moodle_cache()
+    cached = get_moodle_cache(course_filter=course_filter)
     now = time.time()
 
     if not force and (now - _last_sync_ts) < SYNC_COOLDOWN_SEC:
@@ -706,30 +842,41 @@ def sync_moodle_http(username, password, force=False):
                     })
 
             if len(ajax_res) > 1 and not ajax_res[1].get("error"):
+                raw_visible = []
                 for c in (ajax_res[1].get("data") or {}).get("courses", []):
                     cname = str(c.get("fullname") or c.get("shortname") or "Course")[:52]
                     ccode = str(c.get("shortname") or "")[:20]
                     curl = c.get("viewurl") or MOODLE_MY_URL
                     cid = c.get("id") or _extract_course_id(curl)
-                    if _is_sem2_course(cname, ccode, visible=c.get("visible", True)):
-                        courses.append({
-                            "id": cid,
-                            "name": cname,
-                            "code": ccode,
-                            "url": curl,
-                            "progress": c.get("progress"),
-                        })
+                    visible = c.get("visible", True)
+                    if visible is False:
+                        continue
+                    item = {
+                        "id": cid,
+                        "name": cname,
+                        "code": ccode,
+                        "url": curl,
+                        "progress": c.get("progress"),
+                    }
+                    raw_visible.append(item)
+                    if course_filter == "all" or _is_sem2_course(cname, ccode, visible=visible):
+                        courses.append(item)
+                if not courses and raw_visible and course_filter != "all":
+                    non_sem1 = [it for it in raw_visible if not _SEM1_EXCLUDE_RE.search(f"{it['code']} {it['name']}")]
+                    courses = non_sem1 or raw_visible
 
+        limit_courses = 24 if course_filter == "all" else 10
         updated = save_moodle_cache({
             "deadlines": deadlines[:15],
-            "courses": courses[:10],
+            "courses": courses[:limit_courses],
             "last_synced": datetime.now().strftime("%I:%M %p").lstrip("0"),
         })
 
         elapsed = round(time.perf_counter() - t0, 1)
+        scope_lbl = "courses" if course_filter == "all" else "Sem 2 courses"
         return {
             "ok": True,
-            "message": f"Moodle synced in {elapsed}s • {len(updated['deadlines'])} due, {len(updated['courses'])} Sem 2 courses",
+            "message": f"Moodle synced in {elapsed}s • {len(updated['deadlines'])} due, {len(updated['courses'])} {scope_lbl}",
             "data": updated,
         }
 
@@ -982,6 +1129,44 @@ def download_moodle_resource(username, password, course_id, course_name, module_
     }
 
 
+def _build_stream_payload(stream_url, external_url, title, provider="Moodle Recording"):
+    clean_url = _strip_forcedownload(stream_url)
+    return {
+        "ok": True,
+        "kind": "video",
+        "provider": provider,
+        "title": title or "Class Video",
+        "stream_url": f"/api/moodle/video/stream?url={urllib.parse.quote(clean_url, safe='')}",
+        "external_url": external_url,
+    }
+
+
+def _scan_html_for_video(html_text, base_url, item_name, item_url):
+    unescaped = html_lib.unescape(html_text or "")
+    candidates = []
+    for pat in (
+        r'(?:src|href|data-src)\s*=\s*["\']([^"\']+)["\']',
+        r'"(?:src|file|url|streamUrl|videoUrl)"\s*:\s*"([^"]+)"',
+        r'(https?://[^\s"\'<>\\]+)',
+    ):
+        for m in re.finditer(pat, unescaped, re.I):
+            raw = m.group(1).replace("\\/", "/").strip()
+            if raw and not raw.startswith(("javascript:", "data:", "#")):
+                candidates.append(urllib.parse.urljoin(base_url, raw))
+
+    seen = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        found = _extract_video_embed(cand)
+        if found:
+            if found["kind"] == "video" and found["raw_url"].startswith(MOODLE_BASE):
+                return _build_stream_payload(found["raw_url"], item_url, item_name)
+            return {"ok": True, "title": item_name or "Class Video", **found}
+    return None
+
+
 def resolve_moodle_video(username, password, item_url, item_name="", item_key=""):
     if item_key:
         local_path = get_downloads_map().get(str(item_key), "")
@@ -1000,100 +1185,110 @@ def resolve_moodle_video(username, password, item_url, item_name="", item_key=""
     direct = _extract_video_embed(item_url)
     if direct:
         if direct["kind"] == "video" and direct["raw_url"].startswith(MOODLE_BASE):
-            return {
-                "ok": True,
-                "kind": "video",
-                "provider": "Moodle Video",
-                "title": item_name or "Class Recording",
-                "stream_url": f"/api/moodle/video/stream?url={urllib.parse.quote(direct['raw_url'], safe='')}",
-                "external_url": item_url,
-            }
+            return _build_stream_payload(direct["raw_url"], item_url, item_name or "Class Recording", provider="Moodle Video")
         return {"ok": True, "title": item_name or "Class Video", **direct}
 
     if not item_url or not item_url.startswith(MOODLE_BASE):
         return {"ok": False, "message": "Unsupported video URL.", "external_url": item_url}
 
-    opener, _, err = _get_session(username, password)
-    if err:
-        return {"ok": False, "message": err, "external_url": item_url}
-
     probe_url = item_url
     if ("/mod/resource/view.php" in probe_url or "/mod/url/view.php" in probe_url) and "redirect=" not in probe_url:
         probe_url += ("&" if "?" in probe_url else "?") + "redirect=1"
 
-    try:
-        req = urllib.request.Request(
-            probe_url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36"},
-        )
-        with opener.open(req, timeout=12.0) as resp:
-            final_url = resp.geturl()
-            ctype = (resp.headers.get("Content-Type") or "").lower()
+    for force_login in (False, True):
+        opener, _, err = _get_session(username, password, force_login=force_login)
+        if err:
+            return {"ok": False, "message": err, "external_url": item_url}
 
-            if ctype.startswith("video/"):
-                return {
-                    "ok": True,
-                    "kind": "video",
-                    "provider": "Moodle Recording",
-                    "title": item_name or "Class Video",
-                    "stream_url": f"/api/moodle/video/stream?url={urllib.parse.quote(final_url, safe='')}",
-                    "external_url": final_url,
-                }
+        try:
+            req = urllib.request.Request(
+                probe_url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36",
+                    "Range": "bytes=0-65535",
+                },
+            )
+            with opener.open(req, timeout=12.0) as resp:
+                final_url = resp.geturl()
+                ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                cdisp = resp.headers.get("Content-Disposition") or ""
 
-            emb = _extract_video_embed(final_url)
-            if emb:
-                if emb["kind"] == "video" and emb["raw_url"].startswith(MOODLE_BASE):
-                    return {
-                        "ok": True,
-                        "kind": "video",
-                        "provider": "Moodle Recording",
-                        "title": item_name or "Class Video",
-                        "stream_url": f"/api/moodle/video/stream?url={urllib.parse.quote(emb['raw_url'], safe='')}",
-                        "external_url": final_url,
-                    }
-                return {"ok": True, "title": item_name or "Class Video", **emb}
+                if "/login/" in final_url.lower():
+                    if not force_login:
+                        continue
+                    return {"ok": False, "message": "Moodle session expired — opening in Moodle.", "external_url": item_url}
 
-            html = resp.read(200_000).decode("utf-8", errors="ignore")
-            for m in re.finditer(r'(?:src|href)=["\']([^"\']+)["\']', html, re.I):
-                cand = urllib.parse.urljoin(final_url, m.group(1).replace("&amp;", "&"))
-                found = _extract_video_embed(cand)
-                if found:
-                    if found["kind"] == "video" and found["raw_url"].startswith(MOODLE_BASE):
-                        return {
-                            "ok": True,
-                            "kind": "video",
-                            "provider": "Moodle Recording",
-                            "title": item_name or "Class Video",
-                            "stream_url": f"/api/moodle/video/stream?url={urllib.parse.quote(found['raw_url'], safe='')}",
-                            "external_url": item_url,
-                        }
-                    return {"ok": True, "title": item_name or "Class Video", **found}
+                if ctype.startswith("video/"):
+                    return _build_stream_payload(final_url, final_url, item_name)
 
-        return {"ok": False, "message": "No playable video found here—opening in Moodle instead.", "external_url": item_url}
-    except Exception as e:
-        return {"ok": False, "message": f"Video load error: {str(e)[:90]}", "external_url": item_url}
+                emb = _extract_video_embed(final_url)
+                if emb:
+                    if emb["kind"] == "video" and emb["raw_url"].startswith(MOODLE_BASE):
+                        return _build_stream_payload(emb["raw_url"], final_url, item_name)
+                    return {"ok": True, "title": item_name or "Class Video", **emb}
+
+                # Moodle pluginfile often serves .mp4/.mkv as application/octet-stream
+                if ctype == "application/octet-stream":
+                    has_vid_ext = any(ext in (final_url + " " + cdisp).lower() for ext in _VIDEO_MIME_MAP)
+                    if has_vid_ext or _VIDEO_TITLE_RE.search(item_name or ""):
+                        return _build_stream_payload(final_url, final_url, item_name)
+
+                if "html" in ctype or not ctype:
+                    html_txt = resp.read(250_000).decode("utf-8", errors="ignore")
+                    if not force_login and ("/login/index.php" in html_txt.lower() and 'name="password"' in html_txt.lower()):
+                        continue
+                    found = _scan_html_for_video(html_txt, final_url, item_name, item_url)
+                    if found:
+                        return found
+
+                return {"ok": False, "message": "No playable video found here—opening in Moodle instead.", "external_url": item_url}
+        except Exception as e:
+            if not force_login:
+                continue
+            return {"ok": False, "message": f"Video load error: {str(e)[:90]}", "external_url": item_url}
+
+    return {"ok": False, "message": "No playable video found here—opening in Moodle instead.", "external_url": item_url}
 
 
 def open_moodle_video_stream(username, password, video_url, range_header=None):
     if not video_url or not video_url.startswith(MOODLE_BASE):
         return None, "Blocked non-Moodle stream URL."
-    opener, _, err = _get_session(username, password)
-    if err:
-        return None, err
+    clean_url = _strip_forcedownload(video_url)
 
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36"}
-    if range_header:
-        headers["Range"] = range_header
-    req = urllib.request.Request(video_url, headers=headers)
-    try:
-        resp = opener.open(req, timeout=20.0)
-        return resp, ""
-    except urllib.error.HTTPError as he:
-        if he.code in (200, 206):
-            return he, ""
-        return None, f"Stream HTTP {he.code}"
-    except Exception as e:
-        return None, str(e)
+    for force_login in (False, True):
+        opener, _, err = _get_session(username, password, force_login=force_login)
+        if err:
+            return None, err
+
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36"}
+        if range_header:
+            headers["Range"] = range_header
+        req = urllib.request.Request(clean_url, headers=headers)
+        try:
+            resp = opener.open(req, timeout=20.0)
+            final_url = (resp.geturl() or "").lower()
+            ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if "/login/" in final_url or "text/html" in ctype:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                if not force_login:
+                    continue
+                return None, "Moodle session expired for video stream."
+            return resp, ""
+        except urllib.error.HTTPError as he:
+            if he.code in (200, 206):
+                return he, ""
+            if he.code in (401, 403) and not force_login:
+                continue
+            return None, f"Stream HTTP {he.code}"
+        except Exception as e:
+            if not force_login:
+                continue
+            return None, str(e)
+
+    return None, "Could not open Moodle video stream."
 
 
 # ---------------- WebView Auto-Login & Freeze-Recovery JS ----------------
@@ -1101,14 +1296,28 @@ def open_moodle_video_stream(username, password, video_url, range_header=None):
 def build_moodle_login_js(username, password):
     template = r"""
     (function() {
-        if (window.__hubMoodleLoginSent) return "already_sent";
-        if (document.querySelector('.loginerrors, .alert-danger')) return "auth_error";
-
+        const href = (window.location.href || "").toLowerCase();
         const u = document.querySelector('#username, input[name="username"]');
         const p = document.querySelector('#password, input[name="password"]');
-        if (!u || !p) return "not_login_page";
+        if (!u || !p) {
+            if (!href.includes("/login/")) sessionStorage.removeItem('__hub_moodle_attempts');
+            return "not_login_page";
+        }
+
+        const attempts = parseInt(sessionStorage.getItem('__hub_moodle_attempts') || "0", 10);
+        const errBox = document.querySelector('.loginerrors, #loginerrormessage');
+        const alertBox = document.querySelector('.alert-danger');
+        const errTxt = ((errBox && errBox.textContent) || (alertBox && alertBox.textContent) || "").toLowerCase();
+        const isInvalidCreds = !!errBox || errTxt.includes("invalid login") || errTxt.includes("incorrect") || errTxt.includes("try again");
+
+        if (attempts >= 1 && (isInvalidCreds || attempts >= 2)) {
+            return "auth_error";
+        }
+        if (window.__hubMoodleLoginSent) return "already_sent";
 
         window.__hubMoodleLoginSent = true;
+        sessionStorage.setItem('__hub_moodle_attempts', String(attempts + 1));
+
         const setVal = (el, val) => {
             el.focus();
             el.value = val;
@@ -1121,8 +1330,10 @@ def build_moodle_login_js(username, password):
         const form = p.closest('form');
         const btn = (form && form.querySelector('#loginbtn, button[type="submit"], input[type="submit"]'))
                  || document.querySelector('#loginbtn');
-        if (btn) btn.click();
-        else if (form) form.submit();
+        setTimeout(() => {
+            if (btn && !btn.disabled) btn.click();
+            else if (form) form.submit();
+        }, 60);
         return "submitted";
     })();
     """
@@ -1134,6 +1345,7 @@ def build_moodle_fix_js():
     (function() {
         if (window.__hubMoodleGuard) return;
         window.__hubMoodleGuard = true;
+        if (!(window.location.pathname || "").toLowerCase().startsWith("/my")) return;
         setTimeout(() => {
             const stuck = document.querySelectorAll('.bg-pulse-grey, [data-region="loading-placeholder-content"]').length > 0;
             const loaded = document.querySelectorAll('.course-card, [data-region="course-content"] .card, .list-group-item[data-region="course-content"]').length > 0;

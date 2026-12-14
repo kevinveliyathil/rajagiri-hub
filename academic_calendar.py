@@ -3,9 +3,7 @@ import os
 import uuid
 from datetime import date, datetime
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or BASE_DIR, "RajagiriHub")
-os.makedirs(DATA_DIR, exist_ok=True)
+from database import DATA_DIR
 
 CUSTOM_EVENTS_FILE = os.path.join(DATA_DIR, "academic_events.json")
 

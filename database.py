@@ -1,6 +1,4 @@
 import base64
-import ctypes
-import ctypes.wintypes
 import hashlib
 import hmac
 import json
@@ -11,14 +9,32 @@ import sqlite3
 import threading
 from datetime import datetime
 
+if os.name == "nt":
+    import ctypes
+    import ctypes.wintypes
+else:
+    ctypes = None
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or BASE_DIR, "RajagiriHub")
+
+
+def get_data_dir():
+    win_local = os.environ.get("LOCALAPPDATA")
+    if win_local:
+        return os.path.join(win_local, "RajagiriHub")
+    xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(xdg_data or BASE_DIR, "RajagiriHub")
+
+
+DATA_DIR = get_data_dir()
 os.makedirs(DATA_DIR, exist_ok=True)
 
 LEGACY_DB_NAME = os.path.join(BASE_DIR, "hub.db")
 DB_NAME = os.path.join(DATA_DIR, "hub.db")
+_LOCAL_KEY_FILE = os.path.join(DATA_DIR, ".vault_key")
 
 _DPAPI_PREFIX = "dpapi:"
+_LOCAL_PREFIX = "local:"
 _DPAPI_ENTROPY = b"RajagiriHub::Vault::DPAPI::v1"
 _CRYPTPROTECT_UI_FORBIDDEN = 0x01
 _DB_LOCK = threading.RLock()
@@ -30,11 +46,14 @@ _SETTINGS_CACHE = None
 
 # ---------------- Windows DPAPI Encryption (Zero External Dependencies) ----------------
 
-class _DATA_BLOB(ctypes.Structure):
-    _fields_ = [
-        ("cbData", ctypes.wintypes.DWORD),
-        ("pbData", ctypes.POINTER(ctypes.c_char)),
-    ]
+if os.name == "nt" and ctypes is not None:
+    class _DATA_BLOB(ctypes.Structure):
+        _fields_ = [
+            ("cbData", ctypes.wintypes.DWORD),
+            ("pbData", ctypes.POINTER(ctypes.c_char)),
+        ]
+else:
+    _DATA_BLOB = None
 
 
 def _make_blob(raw: bytes):
@@ -43,17 +62,74 @@ def _make_blob(raw: bytes):
 
 
 def _dpapi_available():
-    return os.name == "nt" and hasattr(ctypes, "windll") and hasattr(ctypes.windll, "crypt32")
+    return os.name == "nt" and ctypes is not None and hasattr(ctypes, "windll") and hasattr(ctypes.windll, "crypt32")
+
+
+def _get_local_vault_key() -> bytes:
+    if os.path.isfile(_LOCAL_KEY_FILE):
+        try:
+            with open(_LOCAL_KEY_FILE, "rb") as f:
+                raw = f.read().strip()
+            if len(raw) >= 32:
+                return raw[:32]
+        except Exception:
+            pass
+    key = secrets.token_bytes(32)
+    try:
+        with open(_LOCAL_KEY_FILE, "wb") as f:
+            f.write(key)
+        try:
+            os.chmod(_LOCAL_KEY_FILE, 0o600)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return key
+
+
+def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+    out = bytearray()
+    ctr = 0
+    while len(out) < length:
+        out.extend(hashlib.sha256(key + nonce + ctr.to_bytes(4, "big")).digest())
+        ctr += 1
+    return bytes(out[:length])
+
+
+def _local_encrypt(plaintext: str) -> str:
+    key = _get_local_vault_key()
+    nonce = secrets.token_bytes(16)
+    pt = plaintext.encode("utf-8")
+    ks = _keystream(key, nonce, len(pt))
+    ct = bytes(a ^ b for a, b in zip(pt, ks))
+    tag = hmac.new(key, nonce + ct, hashlib.sha256).digest()
+    return _LOCAL_PREFIX + base64.b64encode(nonce + tag + ct).decode("ascii")
+
+
+def _local_decrypt(stored: str) -> str:
+    try:
+        blob = base64.b64decode(stored[len(_LOCAL_PREFIX):])
+        if len(blob) < 48:
+            return ""
+        nonce, tag, ct = blob[:16], blob[16:48], blob[48:]
+        key = _get_local_vault_key()
+        expected = hmac.new(key, nonce + ct, hashlib.sha256).digest()
+        if not hmac.compare_digest(tag, expected):
+            return ""
+        ks = _keystream(key, nonce, len(ct))
+        return bytes(a ^ b for a, b in zip(ct, ks)).decode("utf-8", errors="ignore")
+    except Exception:
+        return ""
 
 
 def _dpapi_encrypt(plaintext: str) -> str:
     text = "" if plaintext is None else str(plaintext)
     if not text:
         return ""
-    if text.startswith(_DPAPI_PREFIX):
+    if text.startswith((_DPAPI_PREFIX, _LOCAL_PREFIX)):
         return text
     if not _dpapi_available():
-        return text
+        return _local_encrypt(text)
 
     crypt32 = ctypes.windll.crypt32
     kernel32 = ctypes.windll.kernel32
@@ -98,6 +174,8 @@ def _dpapi_decrypt(stored: str) -> str:
     val = "" if stored is None else str(stored)
     if not val:
         return ""
+    if val.startswith(_LOCAL_PREFIX):
+        return _local_decrypt(val)
     if not val.startswith(_DPAPI_PREFIX):
         return val
     if not _dpapi_available():
@@ -324,6 +402,17 @@ def wipe_all_credentials():
         _CRED_CACHE = {}
 
 
+def delete_cred(service):
+    """Deletes a single service's saved credentials from SQLite and memory cache."""
+    with _DB_LOCK:
+        conn = _connect()
+        conn.execute("DELETE FROM credentials WHERE service = ?", (service,))
+        conn.commit()
+        conn.close()
+        cache = _load_cred_cache()
+        cache.pop(service, None)
+
+
 def get_vault_security_status():
     return {
         "encrypted": _dpapi_available(),
@@ -407,6 +496,7 @@ def get_all_settings():
         "min_speed_mbps": min_speed,
         "active_profile": data.get("active_profile", "wifi"),
         "campus_ssid": campus,
+        "moodle_filter": data.get("moodle_filter", "sem2") if data.get("moodle_filter") in ("sem2", "all") else "sem2",
     }
 
 
@@ -435,26 +525,95 @@ def save_mail_cache(unread_count, items):
 
 # ---------------- Timetable & Calendar Storage ----------------
 
+DEFAULT_MCA_S2_TIMETABLE = {
+    "tutor": "Mr. Ajay Antony Joseph",
+    "mon": [
+        {"start": "09:00", "end": "10:30", "subject": "FSD L", "room": "AAJ"},
+        {"start": "11:00", "end": "11:50", "subject": "DAA", "room": "SMA"},
+        {"start": "11:50", "end": "12:40", "subject": "AD", "room": "JV"},
+        {"start": "13:40", "end": "14:40", "subject": "OR", "room": "SG"},
+        {"start": "14:40", "end": "15:40", "subject": "JP L", "room": "AB"},
+        {"start": "15:40", "end": "16:30", "subject": "JP L", "room": "AB"},
+    ],
+    "tue": [
+        {"start": "09:00", "end": "10:30", "subject": "AI", "room": "VMV"},
+        {"start": "11:00", "end": "11:50", "subject": "JP", "room": "AB"},
+        {"start": "11:50", "end": "12:40", "subject": "AD L", "room": "JV"},
+        {"start": "13:40", "end": "16:30", "subject": "CSTAR", "room": ""},
+    ],
+    "wed": [
+        {"start": "09:00", "end": "10:30", "subject": "OR", "room": "SG"},
+        {"start": "11:00", "end": "11:50", "subject": "DAA", "room": "SMA"},
+        {"start": "11:50", "end": "12:40", "subject": "DAA", "room": "SMA"},
+        {"start": "13:40", "end": "14:40", "subject": "AD L", "room": "JV"},
+        {"start": "14:40", "end": "15:40", "subject": "JP L", "room": "AB"},
+        {"start": "15:40", "end": "16:30", "subject": "JP L", "room": "AB"},
+    ],
+    "thu": [
+        {"start": "09:00", "end": "10:30", "subject": "JP", "room": "AB"},
+        {"start": "11:00", "end": "11:50", "subject": "FSD L", "room": "AAJ"},
+        {"start": "11:50", "end": "12:40", "subject": "FSD L", "room": "AAJ"},
+        {"start": "13:40", "end": "14:40", "subject": "AI L", "room": "VMV"},
+        {"start": "14:40", "end": "15:40", "subject": "AI L", "room": "VMV"},
+        {"start": "15:40", "end": "16:30", "subject": "Aptitude", "room": "S"},
+    ],
+    "fri": [
+        {"start": "09:00", "end": "10:30", "subject": "AD", "room": "JV"},
+        {"start": "11:00", "end": "11:50", "subject": "JP", "room": "AB"},
+        {"start": "11:50", "end": "12:40", "subject": "AI", "room": "VMV"},
+        {"start": "13:40", "end": "14:40", "subject": "DAA", "room": "SMA"},
+        {"start": "14:40", "end": "15:40", "subject": "OR", "room": "SG"},
+    ],
+    "sat": [
+        {"start": "09:00", "end": "10:30", "subject": "FSD", "room": "AAJ"},
+        {"start": "11:00", "end": "11:50", "subject": "(SLL) JP L", "room": "AB"},
+        {"start": "11:50", "end": "12:40", "subject": "(SLL) JP L", "room": "AB"},
+    ],
+    "sat_jan2027": [
+        {"start": "09:00", "end": "10:30", "subject": "FSD", "room": "AAJ"},
+        {"start": "11:00", "end": "11:50", "subject": "Aptitude", "room": "S"},
+        {"start": "11:50", "end": "12:40", "subject": "Aptitude", "room": "S"},
+    ],
+}
+
+
+def get_default_timetable():
+    return json.loads(json.dumps(DEFAULT_MCA_S2_TIMETABLE))
+
+
 def get_timetable():
     raw = get_setting("timetable_json", "")
-    default_tt = {"mon": [], "tue": [], "wed": [], "thu": [], "fri": [], "sat": []}
+    default_tt = get_default_timetable()
     if not raw:
         return default_tt
     try:
         parsed = json.loads(raw)
-        for day in default_tt:
+        has_any = any(
+            isinstance(parsed.get(d), list) and len(parsed.get(d)) > 0
+            for d in ("mon", "tue", "wed", "thu", "fri", "sat", "sat_jan2027")
+        )
+        if not has_any and not parsed.get("_user_cleared"):
+            return default_tt
+        out = {"tutor": parsed.get("tutor") or default_tt["tutor"]}
+        for day in ("mon", "tue", "wed", "thu", "fri", "sat", "sat_jan2027"):
             if isinstance(parsed.get(day), list):
-                default_tt[day] = parsed[day]
-        return default_tt
+                out[day] = parsed[day]
+            else:
+                out[day] = list(default_tt.get(day, [])) if day == "sat_jan2027" else []
+        return out
     except Exception:
         return default_tt
 
 
 def save_timetable(data):
-    cleaned = {}
-    for day in ("mon", "tue", "wed", "thu", "fri", "sat"):
+    cleaned = {"tutor": str(data.get("tutor") or DEFAULT_MCA_S2_TIMETABLE["tutor"]).strip()[:80]}
+    total_slots = 0
+    for day in ("mon", "tue", "wed", "thu", "fri", "sat", "sat_jan2027"):
         slots = []
-        for s in (data.get(day) or []):
+        raw_day = data.get(day)
+        if raw_day is None and day == "sat_jan2027":
+            raw_day = DEFAULT_MCA_S2_TIMETABLE["sat_jan2027"]
+        for s in (raw_day or []):
             subject = str(s.get("subject", "")).strip()[:60]
             start = str(s.get("start", "")).strip()[:5]
             end = str(s.get("end", "")).strip()[:5]
@@ -463,7 +622,55 @@ def save_timetable(data):
                 slots.append({"start": start, "end": end, "subject": subject, "room": room})
         slots.sort(key=lambda x: x["start"])
         cleaned[day] = slots
+        total_slots += len(slots)
+    if total_slots == 0:
+        cleaned["_user_cleared"] = True
     set_setting("timetable_json", json.dumps(cleaned))
+    return cleaned
+
+
+DEFAULT_MCA_S2_MARKS = [
+    {"code": "FSD", "name": "Full Stack Development", "series1": "", "series2": "", "assign": ""},
+    {"code": "DAA", "name": "Design & Analysis of Algorithms", "series1": "", "series2": "", "assign": ""},
+    {"code": "AD", "name": "Agile Development", "series1": "", "series2": "", "assign": ""},
+    {"code": "OR", "name": "Operations Research", "series1": "", "series2": "", "assign": ""},
+    {"code": "JP", "name": "Java Programming", "series1": "", "series2": "", "assign": ""},
+    {"code": "AI", "name": "Artificial Intelligence", "series1": "", "series2": "", "assign": ""},
+]
+
+
+def get_marks_data():
+    raw = get_setting("marks_json", "")
+    if not raw:
+        return [dict(row) for row in DEFAULT_MCA_S2_MARKS]
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list) and parsed:
+            return parsed
+    except Exception:
+        pass
+    return [dict(row) for row in DEFAULT_MCA_S2_MARKS]
+
+
+def save_marks_data(rows):
+    cleaned = []
+    for row in (rows or [])[:16]:
+        if not isinstance(row, dict):
+            continue
+        code = str(row.get("code", "")).strip()[:16]
+        name = str(row.get("name", "")).strip()[:64]
+        if not code and not name:
+            continue
+        cleaned.append({
+            "code": code or name[:6].upper(),
+            "name": name or code,
+            "series1": str(row.get("series1", "")).strip()[:8],
+            "series2": str(row.get("series2", "")).strip()[:8],
+            "assign": str(row.get("assign", "")).strip()[:8],
+        })
+    if not cleaned:
+        cleaned = [dict(row) for row in DEFAULT_MCA_S2_MARKS]
+    set_setting("marks_json", json.dumps(cleaned))
     return cleaned
 
 

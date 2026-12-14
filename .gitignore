@@ -24,3 +24,5 @@ Thumbs.db
 
 .webview_cache/
 webview/
+build/
+dist/

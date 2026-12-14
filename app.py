@@ -1,35 +1,68 @@
 import ctypes
 import glob
 import hmac
+import ipaddress
 import json
 import os
 import re
 import secrets
 import socket
 import ssl
+import subprocess
 import sys
 import time
 import urllib.request
+from urllib.parse import quote, urlparse
 
+IS_WINDOWS = os.name == "nt"
+IS_LINUX = sys.platform.startswith("linux")
+IS_MAC = sys.platform == "darwin"
 BG_MODE = "--background" in sys.argv
-_DATA_DIR = os.path.join(
-    os.environ.get("LOCALAPPDATA") or os.path.dirname(os.path.abspath(__file__)),
-    "RajagiriHub",
-)
+WEB_MODE = ("--web" in sys.argv) or ("--lan" in sys.argv)
+LAN_MODE = "--lan" in sys.argv
+
+
+def _resolve_data_dir():
+    base = os.environ.get("LOCALAPPDATA") if IS_WINDOWS else ""
+    if not base:
+        if IS_LINUX:
+            base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+        elif IS_MAC:
+            base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+        else:
+            base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~") or os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, "RajagiriHub")
+
+
+_DATA_DIR = _resolve_data_dir()
 _RUNTIME_FILE = os.path.join(_DATA_DIR, "runtime.json")
+_LOCK_FILE = os.path.join(_DATA_DIR, "hub.lock")
 _INSTANCE_MUTEX = None
 
 
 def _acquire_single_instance_mutex():
-    """Prevents two instances from colliding over Edge WebView2 cache during Windows boot."""
+    """Prevents two desktop instances from colliding over local WebView storage."""
+    if IS_WINDOWS:
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+            k32.CreateMutexW.restype = ctypes.c_void_p
+            k32.GetLastError.restype = ctypes.c_uint32
+            handle = k32.CreateMutexW(None, False, "Local\\RajagiriHubSingleInstanceMutex")
+            already_running = (k32.GetLastError() == 183)
+            return handle, already_running
+        except Exception:
+            return None, False
     try:
-        k32 = ctypes.windll.kernel32
-        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
-        k32.CreateMutexW.restype = ctypes.c_void_p
-        k32.GetLastError.restype = ctypes.c_uint32
-        handle = k32.CreateMutexW(None, False, "Local\\RajagiriHubSingleInstanceMutex")
-        already_running = (k32.GetLastError() == 183)
-        return handle, already_running
+        import fcntl
+        os.makedirs(_DATA_DIR, exist_ok=True)
+        fh = open(_LOCK_FILE, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh, False
+        except OSError:
+            fh.close()
+            return None, True
     except Exception:
         return None, False
 
@@ -60,37 +93,42 @@ if __name__ == "__main__":
             pass
         sys.exit(0)
 
-    _INSTANCE_MUTEX, _already = _acquire_single_instance_mutex()
-    if _already:
-        if BG_MODE:
+    if not LAN_MODE:
+        _INSTANCE_MUTEX, _already = _acquire_single_instance_mutex()
+        if _already:
+            if BG_MODE:
+                sys.exit(0)
+            for _ in range(16):
+                try:
+                    if _call_running_instance("/api/wake", timeout=0.35):
+                        sys.exit(0)
+                except Exception:
+                    pass
+                time.sleep(0.2)
             sys.exit(0)
-        for _ in range(16):
-            try:
-                if _call_running_instance("/api/wake", timeout=0.35):
-                    sys.exit(0)
-            except Exception:
-                pass
-            time.sleep(0.2)
-        sys.exit(0)
 
-os.environ.setdefault(
-    "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-    "--disable-component-update --disable-extensions --no-first-run "
-    "--disable-background-timer-throttling --disable-renderer-backgrounding "
-    "--disable-backgrounding-occluded-windows --proxy-bypass-list=127.0.0.1;localhost",
-)
+if IS_WINDOWS:
+    os.environ.setdefault(
+        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+        "--disable-component-update --disable-extensions --no-first-run "
+        "--disable-background-timer-throttling --disable-renderer-backgrounding "
+        "--disable-backgrounding-occluded-windows --proxy-bypass-list=127.0.0.1;localhost;172.16.0.20;*.rajagiri.edu",
+    )
 
 from datetime import datetime
 import threading
 import traceback
 import webbrowser
-from urllib.parse import quote
-import webview
+try:
+    import webview
+except Exception:
+    webview = None
 from flask import Flask, Response, jsonify, render_template, request, send_file, stream_with_context
 from werkzeug.serving import make_server
 from database import (
     init_db,
     save_cred,
+    delete_cred,
     get_cred,
     get_all_usernames,
     get_saved_status,
@@ -98,6 +136,15 @@ from database import (
     get_setting,
     set_setting,
     get_vault_security_status,
+    has_vault_pin,
+    set_vault_pin,
+    verify_vault_pin,
+    clear_vault_pin,
+    get_timetable,
+    save_timetable,
+    get_default_timetable,
+    get_marks_data,
+    save_marks_data,
     wipe_all_credentials,
 )
 from wifi_engine import (
@@ -106,6 +153,7 @@ from wifi_engine import (
     is_campus_ssid,
     connect_best_wifi,
     disconnect_wifi,
+    reauth_portal,
     check_wifi_status,
     get_campus_signal_map,
     send_portal_keepalive,
@@ -126,8 +174,10 @@ from mail_engine import (
 from fedena_engine import (
     build_scrape_js,
     get_fedena_cache,
+    get_session_cookies as get_fedena_session_cookies,
     save_fedena_cache,
     sync_fedena_http,
+    test_fedena_login,
     update_fedena_prefs,
 )
 from moodle_engine import (
@@ -137,12 +187,16 @@ from moodle_engine import (
     download_moodle_resource,
     fetch_course_modules,
     get_downloads_map,
+    get_recent_downloads,
     get_moodle_cache,
+    get_session_cookies as get_moodle_session_cookies,
     get_subject_notes_folder,
+    infer_video_mime,
     is_safe_notes_path,
     open_moodle_video_stream,
     resolve_moodle_video,
     sync_moodle_http,
+    test_moodle_login,
 )
 from academic_calendar import (
     add_calendar_event,
@@ -150,8 +204,10 @@ from academic_calendar import (
     get_calendar_payload,
 )
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-app = Flask(__name__, template_folder=os.path.join(BASE_DIR, "templates"))
+IS_FROZEN = getattr(sys, "frozen", False)
+BUNDLE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = os.path.dirname(sys.executable) if IS_FROZEN else os.path.dirname(os.path.abspath(__file__))
+app = Flask(__name__, template_folder=os.path.join(BUNDLE_DIR, "templates"))
 app.config["TEMPLATES_AUTO_RELOAD"] = False
 init_db()
 
@@ -218,19 +274,53 @@ _startup_sync_state = {
 
 # ---------------- Local API Security Guard ----------------
 
+def _is_allowed_host(host):
+    clean = (host or "").split(":")[0].strip().lower()
+    if clean in ("127.0.0.1", "localhost", "::1", "[::1]"):
+        return True
+    if not LAN_MODE:
+        return False
+    try:
+        ip = ipaddress.ip_address(clean.strip("[]"))
+        return ip.is_private or ip.is_loopback
+    except ValueError:
+        return clean.endswith(".local")
+
+
 @app.before_request
 def _guard_local_api():
-    host = (request.host or "").split(":")[0].lower()
-    if host not in ("127.0.0.1", "localhost"):
+    if not _is_allowed_host(request.host):
         return jsonify({"ok": False, "message": "Blocked non-local host."}), 403
     if not request.path.startswith("/api/"):
         return None
     origin = (request.headers.get("Origin") or "").strip().lower()
-    if origin and not origin.startswith(("http://127.0.0.1:", "http://localhost:")):
-        return jsonify({"ok": False, "message": "Blocked cross-origin request."}), 403
+    if origin:
+        origin_host = (urlparse(origin).hostname or "").lower()
+        if not _is_allowed_host(origin_host):
+            return jsonify({"ok": False, "message": "Blocked cross-origin request."}), 403
     sent = request.headers.get("X-Hub-Token") or request.args.get("token") or ""
     if not hmac.compare_digest(sent, HUB_API_TOKEN):
         return jsonify({"ok": False, "message": "Unauthorized local API request."}), 403
+
+
+def _eval_js_safe(win, script, timeout=3.5):
+    """Runs win.evaluate_js with a hard timeout so navigation/close never deadlocks worker locks."""
+    if win is None:
+        return None
+    box = {"res": None}
+    done = threading.Event()
+
+    def _run():
+        try:
+            box["res"] = win.evaluate_js(script)
+        except Exception:
+            box["res"] = None
+        finally:
+            done.set()
+
+    threading.Thread(target=_run, daemon=True).start()
+    done.wait(timeout=timeout)
+    return box["res"]
 
 
 def _is_auth_failure(msg):
@@ -296,9 +386,13 @@ def _safe_fedena_cache(saved=None):
     return get_fedena_cache() if s.get("fedena") else dict(_EMPTY_FEDENA_CACHE)
 
 
+def _moodle_filter_mode():
+    return "all" if get_setting("moodle_filter", "sem2") == "all" else "sem2"
+
+
 def _safe_moodle_cache(saved=None):
     s = saved if saved is not None else _clean_saved_status()
-    return get_moodle_cache() if s.get("lms") else dict(_EMPTY_MOODLE_CACHE)
+    return get_moodle_cache(course_filter=_moodle_filter_mode()) if s.get("lms") else dict(_EMPTY_MOODLE_CACHE)
 
 
 def _safe_mail_cache(saved=None):
@@ -346,8 +440,8 @@ def _wipe_all_local_caches():
 
 def _center_coords():
     try:
-        scr = webview.screens[0]
-        sw, sh = scr.width, scr.height
+        scr = webview.screens[0] if webview is not None else None
+        sw, sh = (scr.width, scr.height) if scr else (1920, 1080)
     except Exception:
         sw, sh = 1920, 1080
     return max(40, int((sw - 980) / 2)), max(30, int((sh - 780) / 2))
@@ -644,8 +738,11 @@ def _build_gmail_login_js(email_addr, password):
         const href = (window.location.href || "").toLowerCase();
         if (!href.includes("accounts.google.com")) return "not_google_login";
         const isVis = (el) => !!(el && (el.offsetWidth || el.offsetHeight));
+        const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
         const setVal = (el, val) => {{
-            el.focus(); el.value = val;
+            el.focus();
+            if (nativeSetter) nativeSetter.call(el, val);
+            else el.value = val;
             el.dispatchEvent(new Event("input", {{ bubbles: true }}));
             el.dispatchEvent(new Event("change", {{ bubbles: true }}));
         }};
@@ -653,16 +750,16 @@ def _build_gmail_login_js(email_addr, password):
         const pass = {json.dumps(password or "")};
 
         const p = document.querySelector('input[type="password"][name="Passwd"], input[type="password"]');
-        if (pass && isVis(p) && !window.__hubGmailPassSent) {{
-            window.__hubGmailPassSent = true; setVal(p, pass);
+        if (pass && isVis(p) && !p.dataset.hubFilled) {{
+            p.dataset.hubFilled = "1"; setVal(p, pass);
             const b = document.querySelector('#passwordNext button, #passwordNext');
             if (b) setTimeout(() => b.click(), 140);
             return "pass_submitted";
         }}
 
         const u = document.querySelector('input[type="email"]#identifierId, input[type="email"]');
-        if (email && isVis(u) && !window.__hubGmailEmailSent) {{
-            window.__hubGmailEmailSent = true; setVal(u, email);
+        if (email && isVis(u) && !u.dataset.hubFilled) {{
+            u.dataset.hubFilled = "1"; setVal(u, email);
             const b = document.querySelector('#identifierNext button, #identifierNext');
             if (b) setTimeout(() => b.click(), 140);
             return "email_submitted";
@@ -690,43 +787,29 @@ def _build_gmail_login_js(email_addr, password):
     """
 
 
-def _check_gmail_auth_error_js():
-    return r"""
-    (function() {
+def _build_gmail_login_step_js(email_addr, password):
+    login_expr = _build_gmail_login_js(email_addr, password).strip().rstrip(";")
+    return f"""
+    (function() {{
         const href = (window.location.href || "").toLowerCase();
-        if (!href.includes("accounts.google.com")) return "";
+        if (!href.includes("accounts.google.com")) return JSON.stringify({{kind: "not_google"}});
         const nodes = document.querySelectorAll('[aria-live="assertive"], .o6cuMc, .OyEIQ, div[jsname="B34EJ"]');
-        for (const n of nodes) {
+        for (const n of nodes) {{
             if (!n || !(n.offsetWidth || n.offsetHeight)) continue;
             const txt = (n.textContent || "").trim();
             const low = txt.toLowerCase();
-            if (low.includes("wrong password") || low.includes("couldn't find your google account") || low.includes("couldn’t find your google account") || low.includes("enter a valid email")) return txt;
-        }
-        return "";
-    })();
-    """
-
-
-def _check_gmail_2fa_js():
-    return r"""
-    (function() {
-        const href = (window.location.href || "").toLowerCase();
-        if (!href.includes("accounts.google.com")) return false;
-        if (href.includes("/challenge/pwd") || href.includes("/identifier")) return false;
-        if (href.includes("/challenge/") || href.includes("/speedbump") || href.includes("/interstitials")) return true;
-        const txt = ((document.body && document.body.innerText) || "").toLowerCase();
-        return (
-            txt.includes("2-step verification")
-            || txt.includes("check your phone")
-            || txt.includes("tap yes")
-            || txt.includes("verify it's you")
-            || txt.includes("verify it’s you")
-            || txt.includes("enter the code")
-            || txt.includes("verification code")
-            || txt.includes("google authenticator")
-            || txt.includes("use your passkey")
-        );
-    })();
+            if (low.includes("wrong password") || low.includes("couldn't find your google account") || low.includes("couldn’t find your google account") || low.includes("enter a valid email")) {{
+                return JSON.stringify({{kind: "auth_error", error: txt}});
+            }}
+        }}
+        const isChallenge = !href.includes("/challenge/pwd") && !href.includes("/identifier") && (href.includes("/challenge/") || href.includes("/speedbump") || href.includes("/interstitials"));
+        const bodyLow = ((document.body && document.body.innerText) || "").toLowerCase();
+        if (isChallenge || bodyLow.includes("2-step verification") || bodyLow.includes("check your phone") || bodyLow.includes("tap yes") || bodyLow.includes("verify it's you") || bodyLow.includes("verify it’s you") || bodyLow.includes("enter the code") || bodyLow.includes("verification code") || bodyLow.includes("google authenticator") || bodyLow.includes("use your passkey")) {{
+            return JSON.stringify({{kind: "needs_2fa"}});
+        }}
+        const act = ({login_expr});
+        return JSON.stringify({{kind: "login", action: act}});
+    }})();
     """
 
 
@@ -742,6 +825,8 @@ def _is_gmail_loading_js():
 
 
 def _ensure_mail_agent_window(allow_popup=False, cred_override=None):
+    if webview is None or WEB_MODE:
+        return None
     win = _mail_agent_state["win"]
     is_fresh = False
     cred = cred_override if cred_override is not None else get_cred("mail")
@@ -761,7 +846,7 @@ def _ensure_mail_agent_window(allow_popup=False, cred_override=None):
         win = webview.create_window(MAIL_AGENT_TITLE, start_url, width=1020, height=700, minimized=True, focus=False)
         _mail_agent_state["win"] = win
         win.events.closed += lambda: _mail_agent_state.__setitem__("win", None)
-        win.events.loaded += lambda: loaded_evt.set()
+        win.events.loaded += lambda: (_optimize_webview_performance(win), loaded_evt.set())
         loaded_evt.wait(timeout=1.5)
     elif force_logout:
         try:
@@ -771,9 +856,8 @@ def _ensure_mail_agent_window(allow_popup=False, cred_override=None):
 
     state = {"status": "loading", "href": ""}
     state_and_email_js = _build_gmail_state_and_email_js()
-    err_js = _check_gmail_auth_error_js()
-    tfa_js = _check_gmail_2fa_js()
-    login_js = _build_gmail_login_js(mail_u, mail_p) if (mail_u or mail_p) else ""
+    has_creds = bool(mail_u or mail_p)
+    login_step_js = _build_gmail_login_step_js(mail_u, mail_p)
 
     deadline = time.time() + (12.0 if (is_fresh or force_logout) else 4.5)
     login_detected_at = 0.0
@@ -805,34 +889,25 @@ def _ensure_mail_agent_window(allow_popup=False, cred_override=None):
 
             if "accounts.google.com" in low_url:
                 try:
-                    err_txt = win.evaluate_js(err_js)
-                    if err_txt:
-                        state = {"status": "auth_error", "href": cur_url, "error": str(err_txt)}
+                    step_raw = _eval_js_safe(win, login_step_js, timeout=3.0)
+                    step = json.loads(step_raw) if isinstance(step_raw, str) and step_raw.startswith("{") else (step_raw or {})
+                    if step.get("kind") == "auth_error":
+                        state = {"status": "auth_error", "href": cur_url, "error": str(step.get("error") or "")}
                         break
-                except Exception:
-                    pass
-
-                try:
-                    if win.evaluate_js(tfa_js):
+                    if step.get("kind") == "needs_2fa":
                         state = {"status": "needs_2fa", "href": cur_url}
                         break
                 except Exception:
                     pass
 
-                if login_js:
-                    try:
-                        win.evaluate_js(login_js)
-                    except Exception:
-                        pass
-
-            if time.time() - login_detected_at >= (5.0 if login_js else 0.5):
+            if time.time() - login_detected_at >= (5.0 if has_creds else 0.5):
                 state = {"status": "login", "href": cur_url}
                 break
-            time.sleep(0.22)
+            time.sleep(0.45)
             continue
 
         try:
-            raw = win.evaluate_js(state_and_email_js)
+            raw = _eval_js_safe(win, state_and_email_js, timeout=3.0)
             if raw:
                 bundle = json.loads(raw) if isinstance(raw, str) else raw
                 st_raw = bundle.get("state")
@@ -902,9 +977,9 @@ def _start_mail_login_watcher():
                 try:
                     cur_url = (win.get_current_url() or "").lower()
                     if login_js and "accounts.google.com" in cur_url and "/challenge/" not in cur_url:
-                        win.evaluate_js(login_js)
+                        _eval_js_safe(win, login_js, timeout=3.0)
                     elif "mail.google.com/mail/" in cur_url:
-                        raw = win.evaluate_js(state_and_email_js)
+                        raw = _eval_js_safe(win, state_and_email_js, timeout=3.0)
                         if raw:
                             bundle = json.loads(raw) if isinstance(raw, str) else raw
                             st_raw = bundle.get("state")
@@ -950,12 +1025,12 @@ def run_mail_agent_sync(allow_popup=False, trigger_refresh=True, cred_override=N
 
         if trigger_refresh and not is_fresh:
             try:
-                win.evaluate_js(build_gmail_refresh_js())
+                _eval_js_safe(win, build_gmail_refresh_js(), timeout=3.0)
                 time.sleep(0.22)
                 load_js = _is_gmail_loading_js()
                 wait_until = time.time() + 0.85
                 while time.time() < wait_until:
-                    if not win.evaluate_js(load_js):
+                    if not _eval_js_safe(win, load_js, timeout=2.0):
                         break
                     time.sleep(0.12)
             except Exception:
@@ -965,7 +1040,7 @@ def run_mail_agent_sync(allow_popup=False, trigger_refresh=True, cred_override=N
         scrape_js = build_gmail_scrape_js()
         for _ in range(6):
             try:
-                raw = win.evaluate_js(scrape_js)
+                raw = _eval_js_safe(win, scrape_js, timeout=3.5)
                 if raw:
                     scraped = json.loads(raw) if isinstance(raw, str) else raw
                     if scraped.get("rows"):
@@ -1010,13 +1085,13 @@ def run_mail_agent_fetch_body(uid, legacy_id="", subject=""):
             return {"ok": False, "message": "Could not load full email from Mail Agent."}
 
         nav_js = f"window.location.hash = {json.dumps('#inbox/' + legacy_id)};" if legacy_id else f"window.location.hash = {json.dumps('#search/' + quote(subject))};"
-        win.evaluate_js(nav_js)
+        _eval_js_safe(win, nav_js, timeout=3.0)
         read_js = build_gmail_read_body_js()
         parsed = None
         for _ in range(16):
             time.sleep(0.18)
             try:
-                raw = win.evaluate_js(read_js)
+                raw = _eval_js_safe(win, read_js, timeout=3.0)
                 if raw:
                     parsed = json.loads(raw) if isinstance(raw, str) else raw
                     if parsed and parsed.get("body_text"):
@@ -1024,7 +1099,7 @@ def run_mail_agent_fetch_body(uid, legacy_id="", subject=""):
             except Exception:
                 pass
         try:
-            win.evaluate_js("window.location.hash = '#inbox';")
+            _eval_js_safe(win, "window.location.hash = '#inbox';", timeout=2.0)
         except Exception:
             pass
         if not parsed or not parsed.get("body_text"):
@@ -1055,76 +1130,262 @@ def mail_agent_worker():
 
 # ---------------- Interactive Portal Helpers ----------------
 
-def _open_fedena_interactive_window(cred):
-    win = webview.create_window("Fedena Portal", "https://fedena.rajagiri.edu/", width=1100, height=750)
-    attempted = {"done": False}
-    scrape_js = build_scrape_js()
-    login_js = f"""
+_portal_windows_lock = threading.Lock()
+_portal_windows = {"fedena": None, "lms": None}
+
+
+def _optimize_webview_performance(win):
+    """Detaches unused pywebview per-request WebResourceRequested hooks to prevent UI-thread lag."""
+    try:
+        native = getattr(win, "native", None)
+        browser = getattr(native, "browser", None)
+        wv = getattr(browser, "webview", None)
+        if wv is None or getattr(browser, "_hub_optimized", False):
+            return
+
+        def _apply():
+            try:
+                core = wv.CoreWebView2
+                if core is None:
+                    return
+                browser._hub_optimized = True
+                try:
+                    core.WebResourceRequested -= browser.on_web_resource_request
+                except Exception:
+                    pass
+                try:
+                    core.WebResourceResponseReceived -= browser.on_web_resource_response
+                except Exception:
+                    pass
+                try:
+                    from Microsoft.Web.WebView2.Core import CoreWebView2WebResourceContext
+                    core.RemoveWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+        from System import Action
+        if wv.InvokeRequired:
+            wv.Invoke(Action(_apply))
+        else:
+            _apply()
+    except Exception:
+        pass
+
+
+def _inject_cookies_into_webview(win, cookies, fallback_domain):
+    """Copies authenticated HTTP session cookies into Edge WebView2 so portals skip the login page."""
+    if not cookies:
+        return
+    try:
+        native = getattr(win, "native", None)
+        browser = getattr(native, "browser", None)
+        wv = getattr(browser, "webview", None)
+        if wv is None:
+            return
+
+        def _apply():
+            try:
+                core = wv.CoreWebView2
+                if core is None:
+                    return
+                mgr = core.CookieManager
+                for c in cookies:
+                    dom = (c.domain or fallback_domain).lstrip(".")
+                    path = c.path or "/"
+                    ck = mgr.CreateCookie(str(c.name), str(c.value or ""), dom, path)
+                    ck.IsSecure = bool(c.secure)
+                    mgr.AddOrUpdateCookie(ck)
+            except Exception:
+                pass
+
+        from System import Action
+        if wv.InvokeRequired:
+            wv.Invoke(Action(_apply))
+        else:
+            _apply()
+    except Exception:
+        pass
+
+
+def _bring_window_front(win):
+    for fn in (win.restore, win.show):
+        try:
+            fn()
+        except Exception:
+            pass
+    try:
+        win.on_top = True
+        time.sleep(0.06)
+        win.on_top = False
+    except Exception:
+        pass
+
+
+def _build_fedena_login_js(username, password):
+    return f"""
     (function() {{
-        if (window.__hubFedenaLoginSent) return "already_sent";
         const p = document.querySelector('#user_password, input[name="user[password]"], input[type="password"]');
-        if (!p) return "not_login_page";
+        if (!p) {{
+            sessionStorage.removeItem('__hub_fedena_attempts');
+            return "not_login_page";
+        }}
         const form = p.closest('form');
-        const u = (form && form.querySelector('#user_username, input[name="user[username]"], input[type="text"]')) || document.querySelector('#user_username, input[name="user[username]"]');
+        const u = (form && form.querySelector('#user_username, input[name="user[username]"], input[type="text"]'))
+               || document.querySelector('#user_username, input[name="user[username]"]');
         if (!u) return "not_login_page";
+
+        const attempts = parseInt(sessionStorage.getItem('__hub_fedena_attempts') || "0", 10);
+        const errEl = document.querySelector('#error, .errorExplanation, .flash_msg, .alert-danger');
+        if (attempts >= 1 && (errEl || attempts >= 2)) return "auth_error";
+        if (window.__hubFedenaLoginSent) return "already_sent";
+
         window.__hubFedenaLoginSent = true;
-        const setVal = (el, val) => {{ el.focus(); el.value = val; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); }};
-        setVal(u, {json.dumps(cred["username"])}); setVal(p, {json.dumps(cred["password"])});
+        sessionStorage.setItem('__hub_fedena_attempts', String(attempts + 1));
+        const setVal = (el, val) => {{
+            el.focus();
+            el.value = val;
+            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+        }};
+        setVal(u, {json.dumps(username)});
+        setVal(p, {json.dumps(password)});
         const btn = form && form.querySelector('input[type="submit"], button[type="submit"], .submit');
-        if (btn) btn.click(); else if (form) form.submit();
+        setTimeout(() => {{
+            if (btn && !btn.disabled) btn.click();
+            else if (form) form.submit();
+        }}, 60);
         return "submitted";
     }})();
     """
 
-    def on_loaded():
-        def _worker():
-            time.sleep(0.25)
-            if not attempted["done"]:
+
+def _open_portal_window(key, title, target_url, fallback_domain, width, height, get_cookies_fn, login_js, after_load_js=None, after_load_cb=None):
+    if webview is None or WEB_MODE:
+        webbrowser.open(target_url)
+        return None
+    with _portal_windows_lock:
+        existing = _portal_windows.get(key)
+        if existing is not None:
+            entry = existing
+            win = entry["win"]
+            entry["login_js"] = login_js
+            entry["after_load_js"] = after_load_js
+            entry["after_load_cb"] = after_load_cb
+
+            def _reuse():
+                _optimize_webview_performance(win)
+                _inject_cookies_into_webview(win, get_cookies_fn(), fallback_domain)
+                _bring_window_front(win)
                 try:
-                    if win.evaluate_js(login_js) == "submitted":
-                        attempted["done"] = True
-                        return
+                    win.load_url(target_url)
                 except Exception:
                     pass
-            try:
-                raw = win.evaluate_js(scrape_js)
-                if raw:
-                    parsed = json.loads(raw) if isinstance(raw, str) else raw
-                    if parsed and parsed.get("subjects"):
-                        parsed["last_synced"] = datetime.now().strftime("%I:%M %p").lstrip("0")
-                        save_fedena_cache(parsed)
-            except Exception:
-                pass
-        threading.Thread(target=_worker, daemon=True).start()
 
-    win.events.loaded += on_loaded
-    return win
+            threading.Thread(target=_reuse, daemon=True).start()
+            return win
+
+        placeholder = (
+            "<!doctype html><html><body style='margin:0;background:#08090c;color:#a1a1aa;"
+            "font-family:Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;"
+            f"height:100vh;font-size:14px'>Opening {title}...</body></html>"
+        )
+        win = webview.create_window(title, html=placeholder, width=width, height=height, background_color="#08090c")
+        entry = {
+            "win": win,
+            "booted": False,
+            "lock": threading.Lock(),
+            "login_js": login_js,
+            "after_load_js": after_load_js,
+            "after_load_cb": after_load_cb,
+        }
+        _portal_windows[key] = entry
+
+        def on_closed():
+            with _portal_windows_lock:
+                if _portal_windows.get(key) is entry:
+                    _portal_windows[key] = None
+
+        def on_loaded():
+            def _worker():
+                if not entry["lock"].acquire(blocking=False):
+                    return
+                try:
+                    if not entry["booted"]:
+                        entry["booted"] = True
+                        _optimize_webview_performance(win)
+                        _inject_cookies_into_webview(win, get_cookies_fn(), fallback_domain)
+                        try:
+                            win.load_url(target_url)
+                        except Exception:
+                            pass
+                        return
+
+                    time.sleep(0.18)
+                    try:
+                        res = _eval_js_safe(win, entry["login_js"], timeout=3.5)
+                        if res in ("submitted", "auth_error", "already_sent"):
+                            return
+                    except Exception:
+                        pass
+
+                    if entry["after_load_js"]:
+                        try:
+                            _eval_js_safe(win, entry["after_load_js"], timeout=3.0)
+                        except Exception:
+                            pass
+                    if entry["after_load_cb"]:
+                        try:
+                            entry["after_load_cb"](win)
+                        except Exception:
+                            pass
+                finally:
+                    entry["lock"].release()
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        win.events.closed += on_closed
+        win.events.loaded += on_loaded
+        return win
+
+
+def _open_fedena_interactive_window(cred):
+    scrape_js = build_scrape_js()
+
+    def _after_fedena(win):
+        raw = _eval_js_safe(win, scrape_js, timeout=3.5)
+        if raw:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+            if parsed and parsed.get("subjects"):
+                parsed["last_synced"] = datetime.now().strftime("%I:%M %p").lstrip("0")
+                save_fedena_cache(parsed)
+
+    return _open_portal_window(
+        key="fedena",
+        title="Fedena Portal",
+        target_url="https://fedena.rajagiri.edu/",
+        fallback_domain="fedena.rajagiri.edu",
+        width=1100,
+        height=750,
+        get_cookies_fn=lambda: get_fedena_session_cookies(cred.get("username", "")),
+        login_js=_build_fedena_login_js(cred["username"], cred["password"]),
+        after_load_cb=_after_fedena,
+    )
 
 
 def _open_moodle_interactive_window(cred, target_url=MOODLE_MY_URL):
-    win = webview.create_window("Moodle LMS", target_url, width=1150, height=760)
-    attempted = {"done": False}
-    login_js = build_moodle_login_js(cred["username"], cred["password"])
-    fix_js = build_moodle_fix_js()
-
-    def on_loaded():
-        def _worker():
-            time.sleep(0.25)
-            if not attempted["done"]:
-                try:
-                    if win.evaluate_js(login_js) in ("submitted", "auth_error"):
-                        attempted["done"] = True
-                        return
-                except Exception:
-                    pass
-            try:
-                win.evaluate_js(fix_js)
-            except Exception:
-                pass
-        threading.Thread(target=_worker, daemon=True).start()
-
-    win.events.loaded += on_loaded
-    return win
+    return _open_portal_window(
+        key="lms",
+        title="Moodle LMS",
+        target_url=target_url,
+        fallback_domain="lms.rajagiri.edu",
+        width=1150,
+        height=760,
+        get_cookies_fn=lambda: get_moodle_session_cookies(cred.get("username", "")),
+        login_js=build_moodle_login_js(cred["username"], cred["password"]),
+        after_load_js=build_moodle_fix_js(),
+    )
 
 
 # ---------------- Fast Non-Blocking Auto-Sync Orchestrator ----------------
@@ -1136,6 +1397,9 @@ def _set_startup_step(name, status, message="", auth_error=False):
             _startup_sync_state["messages"][name] = message
         if auth_error:
             _startup_sync_state["auth_errors"][name] = message or f"The username or password for {SERVICE_LABELS.get(name, name)} is wrong."
+
+
+_snapshot_payload_cache = {"ts": 0.0, "running": None, "data": None}
 
 
 def _get_startup_sync_snapshot():
@@ -1150,11 +1414,19 @@ def _get_startup_sync_snapshot():
             "messages": dict(_startup_sync_state["messages"]),
             "auth_errors": dict(_startup_sync_state["auth_errors"]),
         }
+    now = time.time()
+    if snap["running"] and _snapshot_payload_cache["data"] is not None and (now - _snapshot_payload_cache["ts"] < 0.75):
+        snap.update(_snapshot_payload_cache["data"])
+        return snap
     moodle_data = _safe_moodle_cache(saved=saved)
-    snap["fedena"] = _safe_fedena_cache(saved=saved)
-    snap["moodle"] = moodle_data
-    snap["calendar"] = _calendar_with_moodle(moodle_data, saved=saved)
-    snap["mail"] = _safe_mail_cache(saved=saved)
+    payload = {
+        "fedena": _safe_fedena_cache(saved=saved),
+        "moodle": moodle_data,
+        "calendar": _calendar_with_moodle(moodle_data, saved=saved),
+        "mail": _safe_mail_cache(saved=saved),
+    }
+    _snapshot_payload_cache.update({"ts": now, "data": payload})
+    snap.update(payload)
     return snap
 
 
@@ -1266,7 +1538,7 @@ def start_startup_sync(force=False, allow_mail_popup=False, target_services=None
                     return
                 _set_startup_step("moodle", "syncing")
                 try:
-                    res = sync_moodle_http(cred["username"], cred["password"])
+                    res = sync_moodle_http(cred["username"], cred["password"], course_filter=_moodle_filter_mode())
                     msg = res.get("message", "")
                     if res.get("ok"):
                         _set_startup_step("moodle", "done", msg or "Synced")
@@ -1344,6 +1616,22 @@ def handle_error(e):
     return f"<pre style='color:#ff6b6b;background:#08090c;padding:20px;font-family:monospace'>{traceback.format_exc()}</pre>", 500
 
 
+def ensure_internet_for_open():
+    """Fast non-blocking connectivity check for interactive Open Portal/Moodle/Mail actions."""
+    if not _clean_saved_status().get("wifi"):
+        return False, "Connect to Rajagiri Wi-Fi first. Enter your Wi-Fi credentials in Credentials Vault."
+    with wifi_lock:
+        cached = dict(wifi_status_cache)
+    if cached.get("state") == "connected":
+        if (time.time() - cached.get("updated_at", 0.0)) > 45.0:
+            _trigger_async_wifi_refresh(force=False)
+        return True, ""
+    if _fast_tls_reachable("1.1.1.1", timeout=0.35):
+        _trigger_async_wifi_refresh(force=False)
+        return True, ""
+    return ensure_internet(fast=True, try_portal_login=True)
+
+
 def ensure_internet(fast=True, try_portal_login=True):
     if not _clean_saved_status().get("wifi"):
         return False, "Connect to Rajagiri Wi-Fi first. Enter your Wi-Fi credentials in Credentials Vault."
@@ -1414,12 +1702,22 @@ def api_quit():
     main_win_ref["quitting"] = True
 
     def _shutdown_windows():
-        for w in (_mail_agent_state.get("win"), main_win_ref.get("win")):
+        _destroy_tray_icon()
+        with _portal_windows_lock:
+            portal_wins = [e["win"] for e in _portal_windows.values() if e and e.get("win") is not None]
+        for w in [*portal_wins, _mail_agent_state.get("win"), main_win_ref.get("win")]:
             if w is not None:
                 try:
                     w.destroy()
                 except Exception:
                     pass
+        time.sleep(1.2)
+        try:
+            if os.path.exists(_RUNTIME_FILE):
+                os.remove(_RUNTIME_FILE)
+        except Exception:
+            pass
+        os._exit(0)
 
     threading.Thread(target=_shutdown_windows, daemon=True).start()
     return jsonify({"ok": True})
@@ -1447,10 +1745,66 @@ def index():
         fedena_cache=_safe_fedena_cache(saved=saved),
         moodle_cache=moodle_data,
         calendar_data=_calendar_with_moodle(moodle_data, saved=saved),
+        timetable=get_timetable(),
+        marks_data=get_marks_data(),
+        recent_downloads=get_recent_downloads(limit=20),
+        startup_enabled=_is_windows_startup_enabled(),
         hub_token=HUB_API_TOKEN,
         vault_security=get_vault_security_status(),
         needs_setup=_needs_initial_setup(saved=saved),
+        is_linux=IS_LINUX,
+        compact_default=IS_LINUX,
+        platform_label="Ubuntu / Linux" if IS_LINUX else ("macOS" if IS_MAC else "Windows"),
+        lan_mode=LAN_MODE,
     )
+
+
+_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="28" fill="#09090b"/>
+  <rect x="6" y="6" width="116" height="116" rx="24" fill="none" stroke="#6366f1" stroke-opacity="0.45" stroke-width="3"/>
+  <path d="M36 92V36h26c16 0 26 8 26 21 0 10-6 17-16 20l18 15H72L56 79h-6v13H36zm14-25h11c8 0 13-4 13-10s-5-10-13-10H50v20z" fill="#fafafa"/>
+  <circle cx="96" cy="34" r="9" fill="#10b981"/>
+</svg>"""
+
+
+@app.route("/icon.svg")
+def pwa_icon_svg():
+    return Response(_ICON_SVG, mimetype="image/svg+xml")
+
+
+@app.route("/manifest.webmanifest")
+def pwa_manifest():
+    manifest = {
+        "name": "Rajagiri Hub",
+        "short_name": "Rajagiri Hub",
+        "description": "Rajagiri student workspace for Wi-Fi, Fedena ERP, Moodle LMS, Mail & Timetable",
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "background_color": "#09090b",
+        "theme_color": "#09090b",
+        "icons": [
+            {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}
+        ],
+    }
+    return Response(json.dumps(manifest), mimetype="application/manifest+json")
+
+
+@app.route("/sw.js")
+def pwa_service_worker():
+    sw_js = """
+const CACHE_NAME = 'rajagiri-hub-shell-v1';
+self.addEventListener('install', (event) => { self.skipWaiting(); });
+self.addEventListener('activate', (event) => { event.waitUntil(self.clients.claim()); });
+self.addEventListener('fetch', (event) => {
+  const url = new URL(event.request.url);
+  if (url.pathname.startsWith('/api/')) return;
+  event.respondWith(
+    fetch(event.request).catch(() => caches.match(event.request))
+  );
+});
+""".strip()
+    return Response(sw_js, mimetype="application/javascript", headers={"Service-Worker-Allowed": "/"})
 
 
 @app.route("/api/startup-sync", methods=["GET", "POST"])
@@ -1590,9 +1944,207 @@ def api_save():
     return jsonify(res)
 
 
+_tray_state = {"icon": None}
+_STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_STARTUP_REG_NAME = "RajagiriHub"
+
+
+def _linux_autostart_path():
+    cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(cfg, "autostart", "rajagiri-hub.desktop")
+
+
+def _is_windows_startup_enabled():
+    if IS_LINUX:
+        return os.path.isfile(_linux_autostart_path())
+    if not IS_WINDOWS:
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _STARTUP_REG_PATH, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, _STARTUP_REG_NAME)
+            return bool(val)
+    except Exception:
+        return False
+
+
+def _set_windows_startup_enabled(enabled):
+    if IS_LINUX:
+        desktop_path = _linux_autostart_path()
+        try:
+            if enabled:
+                os.makedirs(os.path.dirname(desktop_path), exist_ok=True)
+                exec_cmd = f'"{sys.executable}" --background' if IS_FROZEN else f'"{sys.executable}" "{os.path.abspath(__file__)}" --background'
+                entry = "\n".join([
+                    "[Desktop Entry]",
+                    "Type=Application",
+                    "Name=Rajagiri Hub",
+                    "Comment=Rajagiri Campus Wi-Fi, Fedena, Moodle & Mail Workspace",
+                    f"Exec={exec_cmd}",
+                    "Terminal=false",
+                    "X-GNOME-Autostart-enabled=true",
+                    "",
+                ])
+                with open(desktop_path, "w", encoding="utf-8") as f:
+                    f.write(entry)
+            elif os.path.exists(desktop_path):
+                os.remove(desktop_path)
+            return True, "Startup auto-launch enabled." if enabled else "Startup auto-launch disabled."
+        except Exception as e:
+            return False, f"Could not update Linux autostart setting: {e}"
+    if not IS_WINDOWS:
+        return False, "Startup registration is only supported on Windows and Linux."
+    try:
+        import winreg
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _STARTUP_REG_PATH) as key:
+            if enabled:
+                if IS_FROZEN:
+                    cmd = f'"{sys.executable}" --background'
+                else:
+                    exe = sys.executable
+                    pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+                    launcher = pyw if os.path.isfile(pyw) else exe
+                    cmd = f'"{launcher}" "{os.path.abspath(__file__)}" --background'
+                winreg.SetValueEx(key, _STARTUP_REG_NAME, 0, winreg.REG_SZ, cmd)
+            else:
+                try:
+                    winreg.DeleteValue(key, _STARTUP_REG_NAME)
+                except FileNotFoundError:
+                    pass
+        return True, "Startup auto-launch enabled." if enabled else "Startup auto-launch disabled."
+    except Exception as e:
+        return False, f"Could not update startup setting: {e}"
+
+
+def _setup_tray_icon(win):
+    if os.name != "nt" or _tray_state["icon"] is not None:
+        return
+    try:
+        native = getattr(win, "native", None)
+        if native is None:
+            return
+        import System.Drawing as Drawing
+        import System.Windows.Forms as WinForms
+        from System import Action
+
+        def _create():
+            if _tray_state["icon"] is not None:
+                return
+            ni = WinForms.NotifyIcon()
+            ni.Text = "Rajagiri Hub"
+            ni.Icon = native.Icon or Drawing.SystemIcons.Application
+            menu = WinForms.ContextMenuStrip()
+
+            def _open_hub(_s=None, _e=None):
+                def _wake():
+                    if not main_win_ref["centered"]:
+                        cx, cy = _center_coords()
+                        try:
+                            win.move(cx, cy)
+                        except Exception:
+                            pass
+                        main_win_ref["centered"] = True
+                    _bring_window_front(win)
+                threading.Thread(target=_wake, daemon=True).start()
+
+            def _reconnect(_s=None, _e=None):
+                threading.Thread(target=lambda: _connect_wifi_serialized(), daemon=True).start()
+
+            def _quit(_s=None, _e=None):
+                api_quit()
+
+            it_open = WinForms.ToolStripMenuItem("Open Rajagiri Hub")
+            it_open.Click += _open_hub
+            it_wifi = WinForms.ToolStripMenuItem("Reconnect Campus Wi-Fi")
+            it_wifi.Click += _reconnect
+            it_quit = WinForms.ToolStripMenuItem("Quit")
+            it_quit.Click += _quit
+            menu.Items.Add(it_open)
+            menu.Items.Add(it_wifi)
+            menu.Items.Add(WinForms.ToolStripSeparator())
+            menu.Items.Add(it_quit)
+
+            ni.ContextMenuStrip = menu
+            ni.DoubleClick += _open_hub
+            ni.Visible = True
+            _tray_state["icon"] = ni
+
+        if native.InvokeRequired:
+            native.Invoke(Action(_create))
+        else:
+            _create()
+    except Exception:
+        pass
+
+
+def _notify_tray(title, message):
+    if IS_LINUX:
+        try:
+            subprocess.Popen(
+                ["notify-send", "-a", "Rajagiri Hub", str(title or "Rajagiri Hub")[:63], str(message or "")[:240]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except Exception:
+            return False
+    ni = _tray_state.get("icon")
+    win = main_win_ref.get("win")
+    native = getattr(win, "native", None) if win else None
+    if ni is None or native is None:
+        return False
+    try:
+        import System.Windows.Forms as WinForms
+        from System import Action
+
+        def _show():
+            try:
+                ni.ShowBalloonTip(4000, str(title or "Rajagiri Hub")[:63], str(message or "")[:240], WinForms.ToolTipIcon.Info)
+            except Exception:
+                pass
+
+        if native.InvokeRequired:
+            native.Invoke(Action(_show))
+        else:
+            _show()
+        return True
+    except Exception:
+        return False
+
+
+def _destroy_tray_icon():
+    ni = _tray_state.get("icon")
+    _tray_state["icon"] = None
+    if ni is None:
+        return
+    win = main_win_ref.get("win")
+    native = getattr(win, "native", None) if win else None
+
+    def _cleanup():
+        try:
+            ni.Visible = False
+            ni.Dispose()
+        except Exception:
+            pass
+
+    try:
+        from System import Action
+        if native is not None and native.InvokeRequired:
+            native.Invoke(Action(_cleanup))
+        else:
+            _cleanup()
+    except Exception:
+        _cleanup()
+
+
 @app.route("/api/vault/wipe", methods=["POST"])
 def api_vault_wipe():
+    if has_vault_pin():
+        body = request.get_json(silent=True) or {}
+        if not verify_vault_pin(body.get("pin", "")):
+            return jsonify({"ok": False, "pin_required": True, "message": "Enter your Master Vault PIN to wipe credentials."}), 403
     wipe_all_credentials()
+    clear_vault_pin()
     set_setting("setup_completed", "0")
     set_setting("student_name", "")
     set_setting("student_course", "MCA")
@@ -1601,8 +2153,142 @@ def api_vault_wipe():
     return jsonify({
         "ok": True, "message": "All saved credentials & cached data cleared.",
         "saved": _clean_saved_status(), "student_name": "", "student_course": "MCA", "student_semester": "Sem 2",
-        "needs_setup": True, "calendar": _calendar_with_moodle(_EMPTY_MOODLE_CACHE, saved={}),
+        "needs_setup": True, "pin_enabled": False,
+        "calendar": _calendar_with_moodle(_EMPTY_MOODLE_CACHE, saved={}),
     })
+
+
+@app.route("/api/vault/remove", methods=["POST"])
+def api_vault_remove():
+    body = request.get_json(silent=True) or {}
+    svc = str(body.get("service") or "").strip().lower()
+    if svc not in VAULT_SERVICES:
+        return jsonify({"ok": False, "message": "Unknown service."}), 400
+    delete_cred(svc)
+    if svc == "mail":
+        _reset_mail_agent_session(clear_cache_file=True, force_logout=True)
+    elif svc == "fedena":
+        try:
+            save_fedena_cache(dict(_EMPTY_FEDENA_CACHE))
+        except Exception:
+            pass
+    elif svc == "lms":
+        _wipe_service_cache_files(("*moodle*.json",))
+    elif svc == "wifi":
+        with wifi_lock:
+            wifi_session.update({"connected_since": None, "last_speed_mbps": None, "last_switch_note": "", "last_switch_ts": 0.0, "switching": False, "manual_disconnect": False})
+            wifi_status_cache.update({"state": "unconfigured", "label": "Not Set Up", "on_campus": False, "network_name": "--", "connected_ssid": "", "signal": "", "ping_ms": None, "updated_at": 0.0})
+    saved_after = _clean_saved_status()
+    moodle_data = _safe_moodle_cache(saved=saved_after)
+    return jsonify({
+        "ok": True,
+        "service": svc,
+        "message": f"Removed {SERVICE_LABELS[svc]} credentials.",
+        "saved": saved_after,
+        "needs_setup": _needs_initial_setup(saved=saved_after),
+        "fedena": _safe_fedena_cache(saved=saved_after),
+        "moodle": moodle_data,
+        "mail": _safe_mail_cache(saved=saved_after),
+        "calendar": _calendar_with_moodle(moodle_data, saved=saved_after),
+    })
+
+
+@app.route("/api/vault/test", methods=["POST"])
+def api_vault_test():
+    body = request.get_json(silent=True) or {}
+    svc = str(body.get("service") or "").strip().lower()
+    if svc not in VAULT_SERVICES:
+        return jsonify({"ok": False, "message": "Unknown service."}), 400
+    existing = get_cred(svc)
+    u = str(body.get("username") or existing.get("username") or "").strip()
+    p = str(body.get("password") or "")
+    if not p:
+        p = "" if (svc == "mail" and existing.get("password") == "agent_session") else existing.get("password", "")
+    if not u or not p:
+        return jsonify({"ok": False, "message": f"Enter username and password for {SERVICE_LABELS[svc]} first."})
+
+    if svc == "wifi":
+        ok, msg, _ = _connect_wifi_serialized(cred_override={"username": u, "password": p})
+        return jsonify({"ok": ok, "message": msg})
+    if svc == "fedena":
+        ok, msg = test_fedena_login(u, p)
+        return jsonify({"ok": ok, "message": msg})
+    if svc == "lms":
+        ok, msg = test_moodle_login(u, p)
+        return jsonify({"ok": ok, "message": msg})
+    if not _EMAIL_RE.match(u):
+        return jsonify({"ok": False, "message": "College Mail must end with @rajagiri.edu."})
+    res = run_mail_agent_sync(allow_popup=True, trigger_refresh=False, cred_override={"username": u, "password": p})
+    return jsonify({"ok": bool(res.get("ok")), "message": res.get("message", "Mail check finished.")})
+
+
+@app.route("/api/vault/pin", methods=["GET", "POST"])
+def api_vault_pin():
+    if request.method == "GET":
+        return jsonify({"ok": True, "pin_enabled": has_vault_pin()})
+    body = request.get_json(silent=True) or {}
+    action = str(body.get("action") or "").lower()
+    pin = str(body.get("pin") or "").strip()
+    if action == "verify":
+        ok = verify_vault_pin(pin)
+        return jsonify({"ok": ok, "pin_enabled": has_vault_pin(), "message": "Vault unlocked." if ok else "Incorrect Vault PIN."})
+    if action == "set":
+        if has_vault_pin() and not verify_vault_pin(str(body.get("old_pin") or "")):
+            return jsonify({"ok": False, "message": "Enter current PIN before changing it."}), 403
+        try:
+            set_vault_pin(pin)
+            return jsonify({"ok": True, "pin_enabled": True, "message": "Master Vault PIN enabled."})
+        except ValueError as e:
+            return jsonify({"ok": False, "message": str(e)}), 400
+    if action == "clear":
+        if has_vault_pin() and not verify_vault_pin(pin):
+            return jsonify({"ok": False, "message": "Incorrect current PIN."}), 403
+        clear_vault_pin()
+        return jsonify({"ok": True, "pin_enabled": False, "message": "Master Vault PIN removed."})
+    return jsonify({"ok": False, "message": "Invalid PIN action."}), 400
+
+
+@app.route("/api/system/startup", methods=["GET", "POST"])
+def api_system_startup():
+    if request.method == "GET":
+        return jsonify({"ok": True, "enabled": _is_windows_startup_enabled()})
+    body = request.get_json(silent=True) or {}
+    enabled = bool(body.get("enabled", False))
+    ok, msg = _set_windows_startup_enabled(enabled)
+    return jsonify({"ok": ok, "enabled": _is_windows_startup_enabled(), "message": msg})
+
+
+@app.route("/api/notify", methods=["POST"])
+def api_notify():
+    body = request.get_json(silent=True) or {}
+    sent = _notify_tray(body.get("title", "Rajagiri Hub"), body.get("message", ""))
+    return jsonify({"ok": sent})
+
+
+@app.route("/api/timetable", methods=["GET", "POST"])
+def api_timetable():
+    if request.method == "GET":
+        return jsonify({"ok": True, "data": get_timetable()})
+    body = request.get_json(silent=True) or {}
+    if body.get("reset"):
+        saved_tt = save_timetable(get_default_timetable())
+        return jsonify({"ok": True, "data": saved_tt, "message": "Loaded official MCA S2 timetable."})
+    saved_tt = save_timetable(body.get("data") if isinstance(body.get("data"), dict) else body)
+    return jsonify({"ok": True, "data": saved_tt, "message": "Timetable saved."})
+
+
+@app.route("/api/marks", methods=["GET", "POST"])
+def api_marks():
+    if request.method == "GET":
+        return jsonify({"ok": True, "data": get_marks_data()})
+    body = request.get_json(silent=True) or {}
+    saved_m = save_marks_data(body.get("rows") if isinstance(body.get("rows"), list) else [])
+    return jsonify({"ok": True, "data": saved_m, "message": "Internal marks saved."})
+
+
+@app.route("/api/moodle/downloads", methods=["GET"])
+def api_moodle_downloads():
+    return jsonify({"ok": True, "items": get_recent_downloads(limit=24)})
 
 
 # ---------------- Wi-Fi Routes ----------------
@@ -1614,13 +2300,13 @@ def api_wifi_status():
     if not _clean_saved_status().get("wifi"):
         return jsonify(_unconfigured_wifi_status(settings=settings))
 
-    if force:
+    if force and not wifi_refresh_lock.locked():
         status = dict(_refresh_wifi_cache(force=True))
     else:
         with wifi_lock:
             status = dict(wifi_status_cache)
             age = time.time() - status.get("updated_at", 0.0)
-        if age > 15.0 or status.get("updated_at", 0.0) == 0.0 or status.get("state") in ("unconfigured", "checking"):
+        if force or age > 15.0 or status.get("updated_at", 0.0) == 0.0 or status.get("state") in ("unconfigured", "checking"):
             if status.get("state") == "unconfigured":
                 status["state"] = "checking"
                 status["label"] = "Checking Wi-Fi..."
@@ -1698,6 +2384,17 @@ def api_wifi_speedtest():
     return jsonify({"ok": ok, "mbps": mbps, "ping_ms": ping, "message": msg})
 
 
+@app.route("/api/wifi/reauth", methods=["POST"])
+def api_wifi_reauth():
+    cred = _active_wifi_cred()
+    if not cred.get("username") or not cred.get("password"):
+        return jsonify({"ok": False, "needs_creds": True, "service": "wifi", "message": "Save Rajagiri Wi-Fi credentials first."})
+    ok, msg, active_net = reauth_portal(cred["username"], cred["password"])
+    if ok:
+        _mark_connected_fast(active_net)
+    return jsonify({"ok": ok, "message": msg, "active_network": active_net})
+
+
 @app.route("/api/wifi/smart-switch", methods=["POST"])
 def api_wifi_smart_switch():
     if not _clean_saved_status().get("wifi"):
@@ -1731,7 +2428,7 @@ def api_fedena():
     cred = get_cred("fedena")
     if not cred["username"] or not cred["password"]:
         return jsonify({"ok": False, "needs_creds": True, "service": "fedena", "message": "Save Fedena credentials in Vault first."})
-    ok, err = ensure_internet()
+    ok, err = ensure_internet_for_open()
     if not ok:
         return jsonify({"ok": False, "message": err})
     _open_fedena_interactive_window(cred)
@@ -1779,7 +2476,7 @@ def api_lms():
     body = request.get_json(silent=True) or {}
     req_url = str(body.get("url") or "").strip()
     if req_url.startswith(("http://", "https://")) and not req_url.startswith("https://lms.rajagiri.edu"):
-        ok, err = ensure_internet()
+        ok, err = ensure_internet_for_open()
         if not ok:
             return jsonify({"ok": False, "message": err})
         webbrowser.open(req_url)
@@ -1788,7 +2485,7 @@ def api_lms():
     cred = get_cred("lms")
     if not cred["username"] or not cred["password"]:
         return jsonify({"ok": False, "needs_creds": True, "service": "lms", "message": "Save Moodle LMS credentials in Vault first."})
-    ok, err = ensure_internet()
+    ok, err = ensure_internet_for_open()
     if not ok:
         return jsonify({"ok": False, "message": err})
 
@@ -1802,6 +2499,15 @@ def api_moodle_data():
     return jsonify({"ok": True, "data": _safe_moodle_cache()})
 
 
+@app.route("/api/moodle/filter", methods=["POST"])
+def api_moodle_filter():
+    body = request.get_json(silent=True) or {}
+    mode = "all" if body.get("mode") == "all" else "sem2"
+    set_setting("moodle_filter", mode)
+    data = _safe_moodle_cache()
+    return jsonify({"ok": True, "mode": mode, "data": data, "calendar": _calendar_with_moodle(data)})
+
+
 @app.route("/api/moodle/sync", methods=["POST"])
 def api_moodle_sync():
     cred = get_cred("lms")
@@ -1813,7 +2519,7 @@ def api_moodle_sync():
     if not moodle_sync_lock.acquire(blocking=False):
         return jsonify({"ok": False, "message": "Moodle sync already running...", "data": _safe_moodle_cache()})
     try:
-        res = sync_moodle_http(cred.get("username", ""), cred.get("password", ""))
+        res = sync_moodle_http(cred.get("username", ""), cred.get("password", ""), course_filter=_moodle_filter_mode())
         msg = res.get("message", "")
         if res.get("ok") and isinstance(res.get("data"), dict):
             res["calendar"] = _calendar_with_moodle(res["data"])
@@ -1854,6 +2560,15 @@ def api_moodle_download():
     return jsonify(download_moodle_resource(cred.get("username", ""), cred.get("password", ""), body.get("course_id", 0), body.get("course_name", ""), body.get("module_name", ""), body.get("item_id", ""), body.get("item_name", ""), body.get("item_url", "")))
 
 
+def _open_path_native(target):
+    if IS_WINDOWS:
+        os.startfile(target)
+    elif IS_MAC:
+        subprocess.Popen(["open", target])
+    else:
+        subprocess.Popen(["xdg-open", target], start_new_session=True)
+
+
 @app.route("/api/moodle/open-local", methods=["POST"])
 def api_moodle_open_local():
     body = request.get_json(silent=True) or {}
@@ -1862,7 +2577,7 @@ def api_moodle_open_local():
     if not target or not os.path.exists(target) or not is_safe_notes_path(target):
         return jsonify({"ok": False, "message": "Local note/folder not found. Download it first."})
     try:
-        os.startfile(os.path.dirname(target) if (mode == "folder" and os.path.isfile(target)) else target)
+        _open_path_native(os.path.dirname(target) if (mode == "folder" and os.path.isfile(target)) else target)
         return jsonify({"ok": True, "message": f"Opened {os.path.basename(target)}"})
     except Exception as e:
         return jsonify({"ok": False, "message": f"Could not open file: {e}"})
@@ -1886,11 +2601,14 @@ def api_moodle_video_local():
 @app.route("/api/moodle/video/stream", methods=["GET"])
 def api_moodle_video_stream():
     cred = get_cred("lms")
-    resp, err = open_moodle_video_stream(cred.get("username", ""), cred.get("password", ""), request.args.get("url", ""), range_header=request.headers.get("Range"))
+    video_url = request.args.get("url", "")
+    resp, err = open_moodle_video_stream(cred.get("username", ""), cred.get("password", ""), video_url, range_header=request.headers.get("Range"))
     if err or resp is None:
         return err or "Stream error", 502
     out_headers = {h: resp.headers.get(h) for h in ("Content-Range", "Accept-Ranges", "Content-Length") if resp.headers.get(h)}
-    ctype = resp.headers.get("Content-Type") or "video/mp4"
+    out_headers.setdefault("Accept-Ranges", "bytes")
+    out_headers["Content-Disposition"] = "inline"
+    ctype = infer_video_mime(video_url, resp.headers.get("Content-Type"))
     status_code = getattr(resp, "status", 200) or 200
 
     def _generate():
@@ -1914,7 +2632,7 @@ def api_moodle_video_stream():
 def api_mail():
     if not _clean_saved_status().get("mail"):
         return jsonify({"ok": False, "needs_creds": True, "service": "mail", "message": "Save College Mail credentials in Vault first."})
-    ok, err = ensure_internet()
+    ok, err = ensure_internet_for_open()
     if not ok:
         return jsonify({"ok": False, "message": err})
     body = request.get_json(silent=True) or {}
@@ -1980,9 +2698,20 @@ def api_calendar_delete():
     return jsonify(out)
 
 
+def _detect_lan_ip():
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(0.25)
+            s.connect(("172.16.0.20", 80))
+            return s.getsockname()[0]
+    except Exception:
+        return "127.0.0.1"
+
+
 if __name__ == "__main__":
     server = None
     try:
+        bind_host = "0.0.0.0" if LAN_MODE else "127.0.0.1"
         chosen_port = 0
         for candidate in (18421, 28421, 0):
             if candidate == 0:
@@ -1990,16 +2719,16 @@ if __name__ == "__main__":
                 break
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                    probe.bind(("127.0.0.1", candidate))
+                    probe.bind((bind_host, candidate))
                     chosen_port = probe.getsockname()[1]
                     break
             except OSError:
                 continue
 
         try:
-            server = make_server("127.0.0.1", chosen_port, app, threaded=True)
+            server = make_server(bind_host, chosen_port, app, threaded=True)
         except (OSError, SystemExit):
-            server = make_server("127.0.0.1", 0, app, threaded=True)
+            server = make_server(bind_host, 0, app, threaded=True)
         port = server.server_port
 
         os.makedirs(_DATA_DIR, exist_ok=True)
@@ -2009,46 +2738,81 @@ if __name__ == "__main__":
         # Start Flask and create window FIRST so boot-to-screen is immediate
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
-        cache_dir = os.path.join(_DATA_DIR, "webview")
-        os.makedirs(cache_dir, exist_ok=True)
-
-        start_pos = {"x": -32000, "y": -32000} if BG_MODE else {}
-        win = webview.create_window("Rajagiri Hub", f"http://127.0.0.1:{port}/", width=980, height=780, background_color="#08090c", **start_pos)
-        main_win_ref["win"] = win
-
-        def on_closing():
-            if main_win_ref["quitting"]:
-                return True
-            threading.Thread(target=win.hide, daemon=True).start()
-            return False
-
-        win.events.closing += on_closing
-
-        if BG_MODE:
-            def hide_after_warm():
-                if not main_win_ref["centered"]:
-                    cx, cy = _center_coords()
-                    try:
-                        win.move(cx, cy)
-                    except Exception:
-                        pass
-                    main_win_ref["centered"] = True
-                try:
-                    win.hide()
-                except Exception:
-                    pass
-            win.events.loaded += lambda: threading.Thread(target=hide_after_warm, daemon=True).start()
-
-        # Start background workers after main window creation
+        # Start background workers
         threading.Thread(target=wifi_watchdog_worker, daemon=True).start()
         threading.Thread(target=mail_agent_worker, daemon=True).start()
 
-        webview.start(gui="edgechromium", private_mode=False, storage_path=cache_dir)
+        if WEB_MODE or webview is None:
+            lan_ip = _detect_lan_ip() if LAN_MODE else "127.0.0.1"
+            print(f"Rajagiri Hub running at http://127.0.0.1:{port}/")
+            if LAN_MODE:
+                print(f"Android / Mobile PWA URL (same Wi-Fi): http://{lan_ip}:{port}/")
+            if not BG_MODE and not LAN_MODE:
+                webbrowser.open(f"http://127.0.0.1:{port}/")
+            while not main_win_ref["quitting"]:
+                time.sleep(0.4)
+        else:
+            cache_dir = os.path.join(_DATA_DIR, "webview")
+            os.makedirs(cache_dir, exist_ok=True)
+
+            start_pos = {"x": -32000, "y": -32000} if (BG_MODE and IS_WINDOWS) else {}
+            win_w, win_h = (1020, 670) if IS_LINUX else (1260, 820)
+            min_w, min_h = (720, 520) if IS_LINUX else (820, 620)
+            win = webview.create_window(
+                "Rajagiri Hub",
+                f"http://127.0.0.1:{port}/",
+                width=win_w,
+                height=win_h,
+                min_size=(min_w, min_h),
+                background_color="#09090b",
+                **start_pos,
+            )
+            main_win_ref["win"] = win
+
+            def on_closing():
+                if main_win_ref["quitting"] or not IS_WINDOWS:
+                    main_win_ref["quitting"] = True
+                    return True
+                threading.Thread(target=win.hide, daemon=True).start()
+                return False
+
+            win.events.closing += on_closing
+            win.events.loaded += lambda: (_optimize_webview_performance(win), _setup_tray_icon(win))
+
+            if BG_MODE and IS_WINDOWS:
+                def hide_after_warm():
+                    if not main_win_ref["centered"]:
+                        cx, cy = _center_coords()
+                        try:
+                            win.move(cx, cy)
+                        except Exception:
+                            pass
+                        main_win_ref["centered"] = True
+                    try:
+                        win.hide()
+                    except Exception:
+                        pass
+                win.events.loaded += lambda: threading.Thread(target=hide_after_warm, daemon=True).start()
+
+            try:
+                if IS_WINDOWS:
+                    webview.start(gui="edgechromium", private_mode=False, storage_path=cache_dir)
+                else:
+                    webview.start(private_mode=False, storage_path=cache_dir)
+            except Exception as gui_err:
+                print(f"Desktop WebView unavailable ({gui_err}); opening browser at http://127.0.0.1:{port}/")
+                webbrowser.open(f"http://127.0.0.1:{port}/")
+                while not main_win_ref["quitting"]:
+                    time.sleep(0.4)
     except Exception:
         err = traceback.format_exc()
         print(err)
-        with open(os.path.join(BASE_DIR, "error.log"), "w") as f:
-            f.write(err)
+        try:
+            os.makedirs(_DATA_DIR, exist_ok=True)
+            with open(os.path.join(_DATA_DIR, "error.log"), "w", encoding="utf-8") as f:
+                f.write(err)
+        except Exception:
+            pass
     finally:
         if server is not None:
             server.shutdown()

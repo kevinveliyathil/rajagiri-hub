@@ -13,9 +13,7 @@ import urllib.request
 from datetime import datetime
 from html.parser import HTMLParser
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or BASE_DIR, "RajagiriHub")
-os.makedirs(DATA_DIR, exist_ok=True)
+from database import DATA_DIR
 
 CACHE_FILE = os.path.join(DATA_DIR, "fedena_cache.json")
 DEBUG_FILE = os.path.join(DATA_DIR, "fedena_debug.json")
@@ -29,7 +27,7 @@ _sync_lock = threading.Lock()
 _session_lock = threading.Lock()
 _last_sync_ts = 0.0
 _SSL_CTX = ssl._create_unverified_context()
-_session_state = {"opener": None, "username": "", "pw_hash": "", "ts": 0.0}
+_session_state = {"opener": None, "username": "", "pw_hash": "", "ts": 0.0, "cj": None}
 
 
 # ---------------- 75% Attendance Math & Payload Enrichment ----------------
@@ -528,7 +526,7 @@ def _pw_digest(password):
 
 def _invalidate_session():
     with _session_lock:
-        _session_state.update({"opener": None, "username": "", "pw_hash": "", "ts": 0.0})
+        _session_state.update({"opener": None, "username": "", "pw_hash": "", "ts": 0.0, "cj": None})
 
 
 def _get_session(username, password, force_login=False):
@@ -590,11 +588,29 @@ def _get_session(username, password, force_login=False):
         p_dash = _FedenaHTMLParser()
         p_dash.feed(dash_html)
         if _find_login_form(p_dash.forms):
-            _session_state.update({"opener": None, "username": "", "pw_hash": "", "ts": 0.0})
+            _session_state.update({"opener": None, "username": "", "pw_hash": "", "ts": 0.0, "cj": None})
             return None, "", "", "Fedena login rejected. Check your username/password in the Vault."
 
-        _session_state.update({"opener": opener, "username": username, "pw_hash": pw_h, "ts": time.time()})
+        _session_state.update({"opener": opener, "username": username, "pw_hash": pw_h, "ts": time.time(), "cj": cj})
         return opener, dash_url, dash_html, ""
+
+
+def get_session_cookies(username=""):
+    """Returns cached Fedena session cookies without blocking on network."""
+    with _session_lock:
+        cj = _session_state.get("cj")
+        if cj is None or (_session_state.get("username") and username and _session_state["username"] != username.strip()):
+            return []
+        if time.time() - _session_state.get("ts", 0.0) >= _SESSION_TTL_SEC:
+            return []
+        return list(cj)
+
+
+def test_fedena_login(username, password):
+    _, _, _, err = _get_session(username, password, force_login=True)
+    if err:
+        return False, err
+    return True, "Fedena ERP login verified!"
 
 
 def _rank_next_hop_urls(links, base_url, extra_html=""):
