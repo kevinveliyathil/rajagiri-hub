@@ -69,8 +69,11 @@ def is_campus_ssid(ssid):
     return canonical_ssid(ssid) in CAMPUS_SSIDS
 
 
-def _run_cmd(cmd, timeout=4.5):
+def _run_cmd_res(cmd, timeout=5.0):
     try:
+        env = None
+        if not IS_WINDOWS:
+            env = dict(os.environ, LC_ALL="C", LANG="C")
         res = subprocess.run(
             cmd,
             capture_output=True,
@@ -78,11 +81,17 @@ def _run_cmd(cmd, timeout=4.5):
             encoding="utf-8",
             errors="ignore",
             timeout=timeout,
+            env=env,
             creationflags=CREATE_NO_WINDOW if IS_WINDOWS else 0,
         )
-        return res.stdout or ""
-    except Exception:
-        return ""
+        return res.returncode, (res.stdout or ""), (res.stderr or "")
+    except Exception as e:
+        return -1, "", str(e)
+
+
+def _run_cmd(cmd, timeout=4.5):
+    _rc, out, _err = _run_cmd_res(cmd, timeout=timeout)
+    return out
 
 
 def _run_netsh(args_or_cmd, timeout=4.5):
@@ -149,19 +158,27 @@ def _get_saved_profiles(force=False):
 
 
 def _resolve_windows_profile(target_ssid):
-    """Finds the exact saved Windows profile name (e.g., 'RAJAGIRI 2' or 'RAJAGIRI')."""
+    """Finds the exact saved Wi-Fi profile name on Windows (netsh) or Linux (nmcli)."""
     want = canonical_ssid(target_ssid)
-    for prof in _get_saved_profiles():
-        if canonical_ssid(prof) == want:
-            return prof
-    for prof in _get_saved_profiles(force=True):
-        if canonical_ssid(prof) == want:
-            return prof
+    for force in (False, True):
+        profs = _get_saved_profiles(force=force)
+        for prof in profs:
+            if canonical_ssid(prof) == want:
+                return prof
+        if not IS_WINDOWS and shutil.which("nmcli"):
+            for prof in profs:
+                ssid_val = _run_cmd(["nmcli", "-g", "802-11-wireless.ssid", "con", "show", prof], timeout=2.0).strip()
+                if ssid_val and canonical_ssid(ssid_val) == want:
+                    return prof
     return None
 
 
 def _get_linux_wifi_interface_info():
     if not shutil.which("nmcli"):
+        if shutil.which("iwgetid"):
+            ssid = _run_cmd(["iwgetid", "-r"], timeout=2.0).strip()
+            if ssid:
+                return {"connected": True, "state": "connected", "interface": "", "ssid": _normalize_ssid(ssid), "profile": ssid, "signal": ""}
         return {"connected": False, "state": "disconnected", "interface": "", "ssid": "", "profile": "", "signal": ""}
 
     iface = ""
@@ -172,11 +189,19 @@ def _get_linux_wifi_interface_info():
         parts = _split_nmcli_row(line)
         if len(parts) >= 4 and parts[1].strip().lower() == "wifi":
             cand_iface = _unescape_nmcli(parts[0])
-            cand_state = parts[2].strip().lower()
+            raw_state = parts[2].strip().lower()
+            if raw_state.startswith("connected"):
+                cand_state = "connected"
+            elif "connecting" in raw_state:
+                cand_state = "associating"
+            else:
+                cand_state = raw_state or "disconnected"
             cand_conn = _unescape_nmcli(":".join(parts[3:]))
-            if cand_state.startswith("connected") or not iface:
-                iface, dev_state, conn_name = cand_iface, ("connected" if cand_state.startswith("connected") else cand_state), cand_conn
-                if cand_state.startswith("connected"):
+            if cand_conn in ("--", "(null)"):
+                cand_conn = ""
+            if cand_state == "connected" or not iface:
+                iface, dev_state, conn_name = cand_iface, cand_state, cand_conn
+                if cand_state == "connected":
                     break
 
     active_ssid = ""
@@ -189,6 +214,11 @@ def _get_linux_wifi_interface_info():
             sig_num = parts[-1].strip()
             signal = f"{sig_num}%" if sig_num.isdigit() else ""
             break
+
+    if not active_ssid and conn_name:
+        prop_ssid = _run_cmd(["nmcli", "-g", "802-11-wireless.ssid", "con", "show", conn_name], timeout=2.0).strip()
+        if prop_ssid:
+            active_ssid = prop_ssid
 
     connected = dev_state == "connected" and bool(active_ssid or conn_name)
     clean_name = _normalize_ssid(active_ssid, conn_name) if connected else ""
@@ -298,22 +328,42 @@ def _fast_local_ipv4():
     return ""
 
 
+def _get_linux_iface_ipv4(interface_name=""):
+    if interface_name and shutil.which("nmcli"):
+        ip_raw = _run_cmd(["nmcli", "-g", "IP4.ADDRESS", "dev", "show", interface_name], timeout=2.0)
+        for line in ip_raw.splitlines():
+            cand = line.strip().split("/")[0].strip()
+            if cand and not cand.startswith(("169.254.", "127.", "0.")):
+                return cand
+    if interface_name and shutil.which("ip"):
+        out = _run_cmd(["ip", "-4", "addr", "show", "dev", interface_name], timeout=2.0)
+        m = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/", out)
+        if m and not m.group(1).startswith(("169.254.", "127.", "0.")):
+            return m.group(1)
+    return _fast_local_ipv4()
+
+
 def _get_wifi_ip_and_gateway(interface_name="", need_gateway=False):
     """Returns (ipv4, gateway). Uses <1ms socket lookup unless gateway is explicitly required."""
+    if not IS_WINDOWS:
+        ip = _get_linux_iface_ipv4(interface_name)
+        gw = ""
+        if need_gateway:
+            if interface_name and shutil.which("nmcli"):
+                gw_raw = _run_cmd(["nmcli", "-g", "IP4.GATEWAY", "dev", "show", interface_name], timeout=2.0).strip()
+                if gw_raw and gw_raw != "--":
+                    gw = gw_raw.splitlines()[0].strip()
+            if not gw and shutil.which("ip"):
+                route_out = _run_cmd(["ip", "route", "show", "default"])
+                m_gw = re.search(r"\bvia\s+(\d+\.\d+\.\d+\.\d+)", route_out)
+                if m_gw:
+                    gw = m_gw.group(1)
+        return ip, gw
+
     if not need_gateway:
         fast_ip = _fast_local_ipv4()
         if fast_ip:
             return fast_ip, ""
-
-    if not IS_WINDOWS:
-        fast_ip = _fast_local_ipv4()
-        gw = ""
-        if need_gateway and shutil.which("ip"):
-            route_out = _run_cmd(["ip", "route", "show", "default"])
-            m_gw = re.search(r"\bvia\s+(\d+\.\d+\.\d+\.\d+)", route_out)
-            if m_gw:
-                gw = m_gw.group(1)
-        return fast_ip, gw
 
     out = _run_netsh(["interface", "ip", "show", "addresses"])
     target_low = (interface_name or "").strip().lower()
@@ -367,6 +417,8 @@ def get_campus_signal_map():
         if not shutil.which("nmcli"):
             return signals
         out = _run_cmd(["nmcli", "-t", "-f", "SSID,SIGNAL", "dev", "wifi", "list"])
+        if not out.strip():
+            out = _run_cmd(["nmcli", "-t", "-f", "SSID,SIGNAL", "dev", "wifi", "list", "--rescan", "yes"], timeout=8.0)
         for line in out.splitlines():
             parts = _split_nmcli_row(line)
             if len(parts) < 2:
@@ -571,6 +623,20 @@ def send_portal_keepalive(username, ssid=""):
 def check_wifi_status(preferred_label="Auto"):
     info = get_wifi_interface_info(fresh=True)
     if not info["connected"]:
+        # On Ubuntu/desktop, Ethernet or USB tethering can provide online access even when Wi-Fi is off.
+        wired_ms = _fast_tls_ping("1.1.1.1", timeout=0.6)
+        if wired_ms is not None:
+            return {
+                "state": "connected",
+                "label": "Online (Wired/Tether)",
+                "adapter_state": info["state"],
+                "on_campus": False,
+                "network_name": "Wired / Tether",
+                "connected_ssid": "",
+                "signal": "",
+                "ping_ms": wired_ms,
+                "portal_host": f"{PORTAL_HOST}:{PORTAL_PORT}",
+            }
         return {
             "state": "offline",
             "label": "Connecting..." if info["state"] in ("associating", "authenticating", "discovering") else "Disconnected",
@@ -682,20 +748,26 @@ def _associate_ssid(target_ssid, timeout=6.5):
     if not IS_WINDOWS:
         if not shutil.which("nmcli"):
             return False, "NetworkManager (nmcli) not found on this Linux system."
+        nm_timeout = max(float(timeout), 12.0)
         real_profile = _resolve_windows_profile(target)
+        rc, _out, err_txt = (-1, "", "")
         if real_profile:
-            _run_cmd(["nmcli", "con", "up", "id", real_profile], timeout=timeout)
-        else:
-            _run_cmd(["nmcli", "dev", "wifi", "connect", target], timeout=timeout)
-        deadline = time.time() + timeout
+            rc, _out, err_txt = _run_cmd_res(["nmcli", "--wait", "10", "con", "up", "id", real_profile], timeout=nm_timeout)
+        if rc != 0:
+            rc, _out, err_txt = _run_cmd_res(["nmcli", "--wait", "10", "dev", "wifi", "connect", target], timeout=nm_timeout)
+            if rc != 0:
+                _run_cmd(["nmcli", "dev", "wifi", "rescan"], timeout=6.0)
+                rc, _out, err_txt = _run_cmd_res(["nmcli", "--wait", "10", "dev", "wifi", "connect", target], timeout=nm_timeout)
+        deadline = time.time() + max(float(timeout), 8.0)
         while time.time() < deadline:
-            time.sleep(0.25)
             cur = get_wifi_interface_info(fresh=True)
             if cur["connected"] and cur["ssid"] == target:
-                ip, _ = _wait_for_wifi_ip(cur["interface"], timeout=3.5)
+                ip, _ = _wait_for_wifi_ip(cur["interface"], timeout=4.0)
                 if ip and get_wifi_interface_info(fresh=True)["connected"]:
                     return True, ""
-        return False, f"Could not connect to '{target}' via NetworkManager. Connect once in Ubuntu Wi-Fi settings first."
+            time.sleep(0.25)
+        detail = re.sub(r"\s+", " ", (err_txt or "").replace("Error:", "")).strip()[:100]
+        return False, (f"Ubuntu Wi-Fi error for '{target}': {detail}" if detail else f"Could not connect to '{target}' via NetworkManager. Connect once in Ubuntu Wi-Fi settings first.")
 
     real_profile = _resolve_windows_profile(target)
     if not real_profile:
@@ -726,7 +798,7 @@ def _authenticate_portal(username, password, target, force_login=False):
     """Authenticates with 172.16.0.20:8090 immediately (before Windows NCSI launches Chrome)."""
     info = get_wifi_interface_info(fresh=True)
     if not info["connected"]:
-        return False, f"Windows disconnected from {target} before login."
+        return False, f"Wi-Fi disconnected from {target} before login."
 
     _wait_for_wifi_ip(info["interface"], timeout=3.0)
 
@@ -773,7 +845,7 @@ def _authenticate_portal(username, password, target, force_login=False):
         status, portal_msg = _parse_portal_xml(body)
         if status == "LIVE":
             if not get_wifi_interface_info(fresh=True)["connected"]:
-                return False, f"Windows dropped {target} right after login."
+                return False, f"Wi-Fi dropped {target} right after login."
             return True, f"Connected to {target}!"
         if portal_msg:
             last_msg = re.sub(r"\s+", " ", portal_msg).strip()
@@ -897,7 +969,7 @@ def disconnect_wifi(username="", extra_usernames=None):
             return True, "Logged out of portal & disconnected Wi-Fi." if portal_logged_out else "Disconnected from Wi-Fi."
         if portal_logged_out:
             return True, "Logged out of campus portal."
-        return False, "Could not disconnect Wi-Fi. Check your Windows Wi-Fi adapter."
+        return False, "Could not disconnect Wi-Fi. Check your Wi-Fi adapter."
 
 
 def run_speed_test(duration=2.2):

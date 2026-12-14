@@ -1,7 +1,13 @@
+import email
+import html as html_lib
+import imaplib
 import json
 import os
 import re
+import ssl
 from datetime import date, datetime, timedelta
+from email.header import decode_header
+from email.utils import parsedate_to_datetime
 
 from database import DATA_DIR
 
@@ -379,20 +385,33 @@ def ingest_scraped_mails(raw_rows, gmail_base="https://mail.google.com/mail/u/0/
         sender = _norm_ws(r.get("sender") or "College Mail")[:48]
         sender_email = str(r.get("sender_email") or "").strip()[:80]
         snippet = _norm_ws(r.get("snippet") or "")
+        prefetched_body = re.sub(r"\r\n?", "\n", str(r.get("body_text") or "")).strip()
         legacy_id = str(r.get("legacy_id") or "").strip()
-        uid = legacy_id or f"{d_str}_{idx}_{abs(hash(subject + sender)) % 1000000}"
+        uid = str(r.get("uid") or legacy_id or f"{d_str}_{idx}_{abs(hash(subject + sender)) % 1000000}")
         if uid in seen:
             continue
         seen.add(uid)
 
         prev = prev_by_uid.get(uid, {})
-        body_loaded = bool(prev.get("body_loaded"))
-        body_text = prev.get("body_text", "") if body_loaded else snippet
-        links = prev.get("links", []) if body_loaded else _extract_links(snippet)
-        attachments = prev.get("attachments", []) if body_loaded else [
-            {"filename": str(fn)[:90], "url": ""} for fn in (r.get("attachments") or []) if fn
-        ]
-        summary = prev.get("summary") if body_loaded else _summarize_mail(subject, snippet)
+        body_loaded = bool(prev.get("body_loaded") or prefetched_body)
+        if prev.get("body_loaded") and prev.get("body_text"):
+            body_text = prev["body_text"]
+        elif prefetched_body:
+            body_text = prefetched_body[:15000]
+        else:
+            body_text = snippet
+        if prev.get("body_loaded"):
+            links = prev.get("links", [])
+            attachments = prev.get("attachments", [])
+            summary = prev.get("summary") or _summarize_mail(subject, body_text)
+        else:
+            raw_html_links = r.get("html_links") if isinstance(r.get("html_links"), list) else None
+            links = _extract_links(body_text or snippet, raw_html_links)
+            attachments = [
+                a if isinstance(a, dict) else {"filename": str(a)[:90], "url": ""}
+                for a in (r.get("attachments") or []) if a
+            ]
+            summary = _summarize_mail(subject, body_text or snippet)
         tag = _classify_tag(subject, body_text or snippet, links)
         detected_date = prev.get("detected_date") or _detect_event_date(subject, body_text or snippet)
 
@@ -470,6 +489,171 @@ def update_mail_full_body(uid, body_text, html_links=None, attachments=None):
     if updated_item:
         _save_json(DAILY_CACHE_FILE, raw)
     return updated_item, get_daily_mail_cache()
+
+
+# ---------------- Cross-Platform IMAP Gmail Sync (Linux / Web / Desktop) ----------------
+
+def _decode_mime_str(val):
+    if not val:
+        return ""
+    out = []
+    for chunk, enc in decode_header(str(val)):
+        if isinstance(chunk, bytes):
+            try:
+                out.append(chunk.decode(enc or "utf-8", errors="ignore"))
+            except Exception:
+                out.append(chunk.decode("latin-1", errors="ignore"))
+        else:
+            out.append(str(chunk))
+    return _norm_ws("".join(out))
+
+
+def _strip_html_to_text(raw_html):
+    text = re.sub(r"<(script|style)[^>]*>[\s\S]*?</\1>", " ", raw_html or "", flags=re.I)
+    text = re.sub(r"<br\s*/?>|</(p|div|li|tr|h[1-6])>", "\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html_lib.unescape(text)
+    lines = [_norm_ws(ln) for ln in text.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def _extract_imap_parts(msg):
+    plain_parts = []
+    html_parts = []
+    attachments = []
+    html_links = []
+    for part in (msg.walk() if msg.is_multipart() else [msg]):
+        disp = str(part.get("Content-Disposition") or "").lower()
+        fname = _decode_mime_str(part.get_filename())
+        if fname or "attachment" in disp:
+            attachments.append({"filename": (fname or "Attachment")[:90], "url": ""})
+            continue
+        ctype = (part.get_content_type() or "").lower()
+        if ctype not in ("text/plain", "text/html"):
+            continue
+        raw = part.get_payload(decode=True)
+        if not raw:
+            continue
+        charset = part.get_content_charset() or "utf-8"
+        try:
+            text = raw.decode(charset, errors="ignore")
+        except Exception:
+            text = raw.decode("latin-1", errors="ignore")
+        if ctype == "text/plain":
+            plain_parts.append(text)
+        else:
+            html_parts.append(text)
+            for m in re.finditer(r'<a[^>]+href=["\'](https?://[^"\']+)["\'][^>]*>([\s\S]*?)</a>', text, re.I):
+                lbl = _norm_ws(re.sub(r"<[^>]+>", " ", html_lib.unescape(m.group(2))))
+                html_links.append({"label": lbl, "url": m.group(1)})
+    body = "\n".join(plain_parts).strip() if plain_parts else _strip_html_to_text("\n".join(html_parts))
+    return body, attachments[:10], html_links[:20]
+
+
+def sync_mail_imap(email_addr, password, timeout=9):
+    """Fetches Today + Yesterday College Mail via Gmail IMAP SSL (works without Edge WebView2 / on Linux)."""
+    user = (email_addr or "").strip()
+    pw = password or ""
+    if not user or not pw or pw == "agent_session":
+        return {"ok": False, "needs_login": True, "message": "Enter College Mail credentials first."}
+
+    gmail_base = f"https://mail.google.com/mail/u/?authuser={email_addr}"
+    imap = None
+    try:
+        ctx = ssl.create_default_context()
+        imap = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=timeout, ssl_context=ctx)
+        imap.login(user, pw)
+        imap.select("INBOX", readonly=True)
+
+        since_str = (date.today() - timedelta(days=1)).strftime("%d-%b-%Y")
+        typ, data = imap.search(None, "SINCE", since_str)
+        if typ != "OK":
+            return {"ok": False, "message": "Could not search College Mail INBOX."}
+
+        msg_nums = (data[0] or b"").split()
+        recent_nums = list(reversed(msg_nums[-35:]))
+        rows = []
+
+        for seq in recent_nums:
+            ftyp, fdata = imap.fetch(seq, "(FLAGS RFC822)")
+            if ftyp != "OK" or not fdata:
+                continue
+            raw_bytes = None
+            flags_blob = b""
+            for item in fdata:
+                if isinstance(item, tuple) and len(item) >= 2:
+                    flags_blob = item[0] or b""
+                    raw_bytes = item[1]
+                    break
+            if not raw_bytes:
+                continue
+
+            msg = email.message_from_bytes(raw_bytes)
+            subj = _decode_mime_str(msg.get("Subject")) or "(No Subject)"
+            from_hdr = _decode_mime_str(msg.get("From"))
+            m_email = re.search(r"<([^>]+@[^>]+)>", from_hdr)
+            sender_email = (m_email.group(1) if m_email else from_hdr).strip()
+            sender = re.sub(r"<[^>]+>", "", from_hdr).strip().strip('"') or sender_email or "College Mail"
+
+            date_hdr = msg.get("Date") or ""
+            date_title = date_hdr
+            date_short = ""
+            try:
+                dt = parsedate_to_datetime(date_hdr)
+                if dt.tzinfo is not None:
+                    dt = dt.astimezone()
+                d_local = dt.date()
+                date_title = dt.strftime("%b %d, %Y, %I:%M %p")
+                if d_local == date.today():
+                    date_short = dt.strftime("%I:%M %p").lstrip("0")
+                else:
+                    date_short = dt.strftime("%b %d")
+            except Exception:
+                pass
+
+            body_text, attachments, html_links = _extract_imap_parts(msg)
+            snippet = _norm_ws(body_text)[:280]
+            msg_id = str(msg.get("Message-ID") or seq.decode("ascii", "ignore")).strip("<> ")
+            uid = "imap_" + str(abs(hash(msg_id)) % 10**10)
+            is_unread = b"\\Seen" not in flags_blob
+
+            rows.append({
+                "uid": uid,
+                "legacy_id": "",
+                "sender": sender[:48],
+                "sender_email": sender_email[:80],
+                "subject": subj[:140],
+                "snippet": snippet,
+                "body_text": body_text,
+                "html_links": html_links,
+                "date_title": date_title,
+                "date_short": date_short,
+                "is_unread": is_unread,
+                "attachments": attachments,
+            })
+
+        fresh = ingest_scraped_mails(rows, gmail_base=gmail_base)
+        count_msg = f"Synced {fresh['today_count']} today, {fresh['yesterday_count']} yesterday via IMAP"
+        return {"ok": True, "imap": True, "message": count_msg, "data": fresh}
+    except imaplib.IMAP4.error as e:
+        err_s = str(e)
+        low = err_s.lower()
+        if any(k in low for k in ("application-specific password", "web login required", "invalid credentials", "authenticationfailed", "username and password not accepted")):
+            return {
+                "ok": False,
+                "auth_error": True,
+                "needs_app_pw": True,
+                "message": "Google IMAP needs an App Password (enable 2FA -> App passwords at myaccount.google.com and save it in Vault for College Mail).",
+            }
+        return {"ok": False, "message": f"IMAP error: {err_s[:110]}"}
+    except Exception as e:
+        return {"ok": False, "message": f"Mail connection error: {str(e)[:110]}"}
+    finally:
+        if imap is not None:
+            try:
+                imap.logout()
+            except Exception:
+                pass
 
 
 # ---------------- WebView2 Gmail Agent JavaScript (textContent-safe) ----------------

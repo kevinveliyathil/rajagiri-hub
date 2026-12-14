@@ -18,11 +18,16 @@ if [ ! -d "$VENV_DIR" ]; then
   python3 -m venv --system-site-packages "$VENV_DIR"
 fi
 
-# Install dependencies if Flask isn't installed yet
+# Install dependencies if Flask or requests isn't installed yet
 if ! "$VENV_DIR/bin/python" -c "import flask, requests" >/dev/null 2>&1; then
   echo "[Rajagiri Hub] Installing Python dependencies..."
   "$VENV_DIR/bin/pip" install --upgrade pip
   "$VENV_DIR/bin/pip" install -r "$APP_DIR/requirements.txt"
+fi
+
+if ! "$VENV_DIR/bin/python" -c "import gi; gi.require_version('WebKit2', '4.1')" >/dev/null 2>&1; then
+  echo "[Rajagiri Hub] Tip: for an embedded desktop window instead of your browser, install:"
+  echo "  sudo apt install -y python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1"
 fi
 
 # Optionally install Desktop entry for Ubuntu App Launcher (unless --no-desktop)

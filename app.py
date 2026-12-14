@@ -20,6 +20,7 @@ IS_MAC = sys.platform == "darwin"
 BG_MODE = "--background" in sys.argv
 WEB_MODE = ("--web" in sys.argv) or ("--lan" in sys.argv)
 LAN_MODE = "--lan" in sys.argv
+_RUNTIME_WEB_FALLBACK = {"active": False}
 
 
 def _resolve_data_dir():
@@ -169,6 +170,7 @@ from mail_engine import (
     ingest_scraped_mails,
     save_mail_debug,
     set_agent_signed_in,
+    sync_mail_imap,
     update_mail_full_body,
 )
 from fedena_engine import (
@@ -335,14 +337,19 @@ def _is_2fa_challenge(msg):
     return any(k in low for k in _2FA_KEYWORDS)
 
 
-def _fast_tls_reachable(host="fedena.rajagiri.edu", timeout=0.55):
-    try:
-        ctx = ssl.create_default_context()
-        with socket.create_connection((host, 443), timeout=timeout) as sock:
-            with ctx.wrap_socket(sock, server_hostname=host):
-                return True
-    except Exception:
-        return False
+def _fast_tls_reachable(host="1.1.1.1", timeout=1.5):
+    targets = [(host, 443)]
+    if host != "1.1.1.1":
+        targets.insert(0, ("1.1.1.1", 443))
+    for target_host, port in targets:
+        try:
+            ctx = ssl.create_default_context()
+            with socket.create_connection((target_host, port), timeout=timeout) as sock:
+                with ctx.wrap_socket(sock, server_hostname=target_host):
+                    return True
+        except Exception:
+            continue
+    return False
 
 
 def _clean_settings():
@@ -387,7 +394,16 @@ def _safe_fedena_cache(saved=None):
 
 
 def _moodle_filter_mode():
-    return "all" if get_setting("moodle_filter", "sem2") == "all" else "sem2"
+    explicit = get_setting("moodle_filter", "")
+    if explicit == "all":
+        return "all"
+    if explicit == "sem2":
+        prof = _get_student_profile()
+        if prof["course"] != "MCA" or prof["semester"] != "Sem 2":
+            return "all"
+        return "sem2"
+    prof = _get_student_profile()
+    return "sem2" if (prof["course"] == "MCA" and prof["semester"] == "Sem 2") else "all"
 
 
 def _safe_moodle_cache(saved=None):
@@ -825,8 +841,8 @@ def _is_gmail_loading_js():
 
 
 def _ensure_mail_agent_window(allow_popup=False, cred_override=None):
-    if webview is None or WEB_MODE:
-        return None
+    if webview is None or WEB_MODE or _RUNTIME_WEB_FALLBACK["active"]:
+        return None, {"status": "no_webview", "href": ""}, False
     win = _mail_agent_state["win"]
     is_fresh = False
     cred = cred_override if cred_override is not None else get_cred("mail")
@@ -1009,7 +1025,20 @@ def run_mail_agent_sync(allow_popup=False, trigger_refresh=True, cred_override=N
     win = None
     keep_visible = False
     try:
+        cred = cred_override if cred_override is not None else get_cred("mail")
+        no_webview = (webview is None or WEB_MODE or _RUNTIME_WEB_FALLBACK["active"])
+        if IS_LINUX or no_webview:
+            imap_res = sync_mail_imap(cred.get("username", ""), cred.get("password", ""))
+            if imap_res.get("ok"):
+                return imap_res
+            if no_webview:
+                if imap_res.get("needs_app_pw"):
+                    return {"ok": False, "needs_login": True, "message": imap_res.get("message", ""), "data": cached}
+                return {"ok": False, "message": imap_res.get("message", "Mail sync unavailable in browser mode."), "data": cached}
+
         win, state, is_fresh = _ensure_mail_agent_window(allow_popup=allow_popup, cred_override=cred_override)
+        if state.get("status") == "no_webview":
+            return {"ok": False, "message": "Install WebKitGTK (`sudo apt install python3-gi gir1.2-webkit2-4.1`) or use a Google App Password for IMAP Mail sync.", "data": cached}
         if state.get("status") == "auth_error":
             return {"ok": False, "auth_error": True, "service": "mail", "service_label": SERVICE_LABELS["mail"], "message": "The username or password for College Mail is wrong.", "data": cached}
         if state.get("status") == "needs_2fa":
@@ -1070,6 +1099,13 @@ def run_mail_agent_sync(allow_popup=False, trigger_refresh=True, cred_override=N
 def run_mail_agent_fetch_body(uid, legacy_id="", subject=""):
     if not _clean_saved_status().get("mail"):
         return {"ok": False, "message": "Save College Mail credentials first."}
+    cache_now = get_daily_mail_cache()
+    for bucket in ("today_items", "yesterday_items"):
+        for it in cache_now.get(bucket, []):
+            if str(it.get("uid")) == str(uid) and it.get("body_loaded") and it.get("body_text"):
+                return {"ok": True, "item": it, "data": cache_now}
+    if webview is None or WEB_MODE or _RUNTIME_WEB_FALLBACK["active"]:
+        return {"ok": False, "message": "Click Go to Mail ↗ to open this message in Gmail."}
     if not _mail_agent_lock.acquire(timeout=8.0):
         return {"ok": False, "message": "Mail Agent is busy syncing. Try again in a moment."}
     win = None
@@ -1262,7 +1298,7 @@ def _build_fedena_login_js(username, password):
 
 
 def _open_portal_window(key, title, target_url, fallback_domain, width, height, get_cookies_fn, login_js, after_load_js=None, after_load_cb=None):
-    if webview is None or WEB_MODE:
+    if webview is None or WEB_MODE or _RUNTIME_WEB_FALLBACK["active"]:
         webbrowser.open(target_url)
         return None
     with _portal_windows_lock:
@@ -1618,31 +1654,32 @@ def handle_error(e):
 
 def ensure_internet_for_open():
     """Fast non-blocking connectivity check for interactive Open Portal/Moodle/Mail actions."""
-    if not _clean_saved_status().get("wifi"):
-        return False, "Connect to Rajagiri Wi-Fi first. Enter your Wi-Fi credentials in Credentials Vault."
     with wifi_lock:
         cached = dict(wifi_status_cache)
     if cached.get("state") == "connected":
         if (time.time() - cached.get("updated_at", 0.0)) > 45.0:
             _trigger_async_wifi_refresh(force=False)
         return True, ""
-    if _fast_tls_reachable("1.1.1.1", timeout=0.35):
+    if _fast_tls_reachable("1.1.1.1", timeout=1.1):
         _trigger_async_wifi_refresh(force=False)
         return True, ""
+    if not _clean_saved_status().get("wifi"):
+        return False, "No internet detected. Connect to Wi-Fi or save Rajagiri Wi-Fi credentials in Vault."
     return ensure_internet(fast=True, try_portal_login=True)
 
 
 def ensure_internet(fast=True, try_portal_login=True):
-    if not _clean_saved_status().get("wifi"):
-        return False, "Connect to Rajagiri Wi-Fi first. Enter your Wi-Fi credentials in Credentials Vault."
+    has_wifi_creds = bool(_clean_saved_status().get("wifi"))
     if fast:
         with wifi_lock:
             cached = dict(wifi_status_cache)
         if cached.get("state") == "connected" and (time.time() - cached.get("updated_at", 0.0)) < 90.0:
             return True, ""
-        if _fast_tls_reachable(timeout=0.45):
+        if _fast_tls_reachable(timeout=1.3):
             _trigger_async_wifi_refresh(force=False)
             return True, ""
+    if not has_wifi_creds:
+        return False, "No internet detected. Connect to Wi-Fi or save Rajagiri Wi-Fi credentials in Vault."
 
     preferred = canonical_ssid(get_setting("campus_ssid", "Auto"))
     status = _refresh_wifi_cache(force=True)
@@ -1657,7 +1694,7 @@ def ensure_internet(fast=True, try_portal_login=True):
         if status["state"] == "offline" and not status.get("connected_ssid") and get_campus_signal_map():
             ok, msg, _ = _connect_wifi_serialized(target_ssid=preferred, force_switch=(preferred in CAMPUS_SSIDS))
             return ok, msg
-    return False, "Wi-Fi is not connected. Connect to Rajagiri Wi-Fi first."
+    return False, "Wi-Fi is not connected. Connect to Rajagiri Wi-Fi or internet first."
 
 
 @app.route("/favicon.ico")
@@ -1868,6 +1905,10 @@ def _save_profile_and_creds(data, require_name=False):
         set_setting("student_course", course)
     if semester in ALLOWED_SEMESTERS:
         set_setting("student_semester", semester)
+    if (course in ALLOWED_COURSES or semester in ALLOWED_SEMESTERS):
+        prof_now = _get_student_profile()
+        if prof_now["course"] != "MCA" or prof_now["semester"] != "Sem 2":
+            set_setting("moodle_filter", "all")
     for svc, (u, final_p) in pending.items():
         save_cred(svc, u, final_p)
 
@@ -2800,6 +2841,7 @@ if __name__ == "__main__":
                 else:
                     webview.start(private_mode=False, storage_path=cache_dir)
             except Exception as gui_err:
+                _RUNTIME_WEB_FALLBACK["active"] = True
                 print(f"Desktop WebView unavailable ({gui_err}); opening browser at http://127.0.0.1:{port}/")
                 webbrowser.open(f"http://127.0.0.1:{port}/")
                 while not main_win_ref["quitting"]:

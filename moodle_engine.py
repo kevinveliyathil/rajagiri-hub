@@ -276,6 +276,12 @@ def get_moodle_cache(course_filter="sem2"):
             if not entry.get("id"):
                 entry["id"] = _extract_course_id(entry.get("url", ""))
             filtered_courses.append(entry)
+    if not filtered_courses and raw_courses and course_filter != "all":
+        for c in raw_courses:
+            entry = dict(c)
+            if not entry.get("id"):
+                entry["id"] = _extract_course_id(entry.get("url", ""))
+            filtered_courses.append(entry)
     return {
         "deadlines": _clean_list(raw.get("deadlines", [])),
         "courses": filtered_courses,
