@@ -577,8 +577,24 @@ DEFAULT_MCA_S2_TIMETABLE = {
 }
 
 
-def get_default_timetable():
-    return json.loads(json.dumps(DEFAULT_MCA_S2_TIMETABLE))
+def get_default_timetable(course=None, semester=None):
+    c = (course or get_setting("student_course", "MCA") or "MCA").strip()
+    sem = (semester or get_setting("student_semester", "Sem 2") or "Sem 2").strip()
+    if c == "MCA" and sem == "Sem 2":
+        out = json.loads(json.dumps(DEFAULT_MCA_S2_TIMETABLE))
+        out["course_label"] = "MCA Sem 2"
+        return out
+    return {
+        "tutor": "",
+        "course_label": f"{c} {sem}".strip(),
+        "mon": [],
+        "tue": [],
+        "wed": [],
+        "thu": [],
+        "fri": [],
+        "sat": [],
+        "sat_jan2027": [],
+    }
 
 
 def get_timetable():
@@ -594,7 +610,10 @@ def get_timetable():
         )
         if not has_any and not parsed.get("_user_cleared"):
             return default_tt
-        out = {"tutor": parsed.get("tutor") or default_tt["tutor"]}
+        out = {
+            "tutor": parsed.get("tutor") if parsed.get("tutor") is not None else default_tt["tutor"],
+            "course_label": parsed.get("course_label") or default_tt.get("course_label", ""),
+        }
         for day in ("mon", "tue", "wed", "thu", "fri", "sat", "sat_jan2027"):
             if isinstance(parsed.get(day), list):
                 out[day] = parsed[day]
@@ -606,12 +625,19 @@ def get_timetable():
 
 
 def save_timetable(data):
-    cleaned = {"tutor": str(data.get("tutor") or DEFAULT_MCA_S2_TIMETABLE["tutor"]).strip()[:80]}
+    c = (get_setting("student_course", "MCA") or "MCA").strip()
+    sem = (get_setting("student_semester", "Sem 2") or "Sem 2").strip()
+    default_tutor = DEFAULT_MCA_S2_TIMETABLE["tutor"] if (c == "MCA" and sem == "Sem 2") else ""
+    tutor_val = data.get("tutor")
+    cleaned = {
+        "tutor": (str(tutor_val).strip()[:80] if tutor_val is not None else default_tutor),
+        "course_label": str(data.get("course_label") or f"{c} {sem}".strip()).strip()[:40],
+    }
     total_slots = 0
     for day in ("mon", "tue", "wed", "thu", "fri", "sat", "sat_jan2027"):
         slots = []
         raw_day = data.get(day)
-        if raw_day is None and day == "sat_jan2027":
+        if raw_day is None and day == "sat_jan2027" and (c == "MCA" and sem == "Sem 2"):
             raw_day = DEFAULT_MCA_S2_TIMETABLE["sat_jan2027"]
         for s in (raw_day or []):
             subject = str(s.get("subject", "")).strip()[:60]
@@ -642,10 +668,14 @@ DEFAULT_MCA_S2_MARKS = [
 def get_marks_data():
     raw = get_setting("marks_json", "")
     if not raw:
-        return [dict(row) for row in DEFAULT_MCA_S2_MARKS]
+        c = (get_setting("student_course", "MCA") or "MCA").strip()
+        sem = (get_setting("student_semester", "Sem 2") or "Sem 2").strip()
+        if c == "MCA" and sem == "Sem 2":
+            return [dict(row) for row in DEFAULT_MCA_S2_MARKS]
+        return []
     try:
         parsed = json.loads(raw)
-        if isinstance(parsed, list) and parsed:
+        if isinstance(parsed, list):
             return parsed
     except Exception:
         pass
@@ -668,8 +698,6 @@ def save_marks_data(rows):
             "series2": str(row.get("series2", "")).strip()[:8],
             "assign": str(row.get("assign", "")).strip()[:8],
         })
-    if not cleaned:
-        cleaned = [dict(row) for row in DEFAULT_MCA_S2_MARKS]
     set_setting("marks_json", json.dumps(cleaned))
     return cleaned
 

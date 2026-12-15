@@ -451,7 +451,7 @@ def get_campus_signal_map():
 
 
 def pick_best_campus_ssid(prefer_current=True):
-    """Returns ordered list of campus SSIDs to try. Keeps current campus SSID first when prefer_current=True to prevent unnecessary hopping."""
+    """Returns ordered list of campus SSIDs to try, prioritizing visible strong APs."""
     saved = [s for s in CAMPUS_SSIDS if _resolve_windows_profile(s)]
     if not saved:
         saved = list(CAMPUS_SSIDS)
@@ -465,10 +465,9 @@ def pick_best_campus_ssid(prefer_current=True):
         visible_saved = [s for s in saved if s in signals]
         if visible_saved:
             visible_saved.sort(key=lambda s: signals.get(s, 0), reverse=True)
-            ordered = visible_saved + [s for s in saved if s not in visible_saved]
+            ordered = visible_saved
 
     if prefer_current and cur_campus and cur_campus in ordered:
-        # Keep current campus SSID first unless its signal is critically weak (<30%) and the other is much stronger
         cur_sig = signals.get(cur_campus, 100)
         best_other = max((signals.get(s, 0) for s in ordered if s != cur_campus), default=0)
         if cur_sig >= 30 or (best_other - cur_sig) < 25:
@@ -810,12 +809,20 @@ def _authenticate_portal(username, password, target, force_login=False):
     scheme, host, port = _portal_cache.get(target, ("http", PORTAL_HOST, PORTAL_PORT))
 
     portal_up = False
-    deadline = time.time() + 2.5
+    deadline = time.time() + 1.4
+    gw_checked = False
     while time.time() < deadline:
-        if _tcp_ping_ms(host, port, timeout=0.5) is not None:
+        if _tcp_ping_ms(host, port, timeout=0.45) is not None:
             portal_up = True
             break
-        time.sleep(0.2)
+        if not gw_checked:
+            gw_checked = True
+            _, gw = _get_wifi_ip_and_gateway(info["interface"], need_gateway=True)
+            if gw and gw != host and _tcp_ping_ms(gw, PORTAL_PORT, timeout=0.45) is not None:
+                host = gw
+                portal_up = True
+                break
+        time.sleep(0.18)
 
     if not portal_up:
         if not force_login and _has_internet(timeout=1.2):
@@ -973,34 +980,43 @@ def disconnect_wifi(username="", extra_usernames=None):
 
 
 def run_speed_test(duration=2.2):
-    """Proxy-safe download throughput test with automatic fallback."""
+    """Proxy-safe download throughput test timed from first payload byte (excludes TLS latency)."""
     ping_ms = _best_internet_ping_ms()
     urls = (
-        "https://speed.cloudflare.com/__down?bytes=6000000",
+        "https://speed.cloudflare.com/__down?bytes=8000000",
+        "https://cachefly.cachefly.net/10mb.test",
         "https://proof.ovh.net/files/10Mb.dat",
     )
 
     for url in urls:
         downloaded = 0
-        t0 = time.perf_counter()
+        dl_start = None
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with _NO_PROXY_OPENER.open(req, timeout=3.2) as resp:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0", "Cache-Control": "no-store"},
+            )
+            with _NO_PROXY_OPENER.open(req, timeout=3.0) as resp:
                 while True:
                     chunk = resp.read(65536)
                     if not chunk:
                         break
+                    now_ts = time.perf_counter()
+                    if dl_start is None:
+                        dl_start = now_ts
                     downloaded += len(chunk)
-                    if (time.perf_counter() - t0) >= duration:
+                    if (now_ts - dl_start) >= duration:
                         break
         except Exception:
             pass
 
-        if downloaded > 0:
-            elapsed = max(0.2, time.perf_counter() - t0)
+        if downloaded > 0 and dl_start is not None:
+            elapsed = max(0.25, time.perf_counter() - dl_start)
             mbps = round((downloaded * 8) / (elapsed * 1_000_000), 1)
             return True, mbps, ping_ms, f"Download speed: {mbps} Mbps"
 
+    if ping_ms is not None:
+        return True, 0.0, ping_ms, f"Online ({ping_ms} ms ping; download host firewalled)"
     return False, 0.0, ping_ms, "Speed test unreachable (firewall/timeout)."
 
 
@@ -1094,7 +1110,7 @@ def smart_switch_by_speed(username, password, preferred_net="Auto", min_speed_mb
         if not ok_alt_spd:
             alt_mbps = 0.0
 
-        if alt_mbps >= max(cur_mbps + 1.0, cur_mbps * 1.25):
+        if alt_mbps >= max(cur_mbps + 1.5, cur_mbps * 1.35):
             return {
                 "ok": True,
                 "switched": True,

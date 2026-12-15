@@ -486,7 +486,7 @@ def _extract_attendance_from_tables(tables, page_url):
     return None
 
 
-def _http_get(opener, url, timeout=7.5):
+def _http_get(opener, url, timeout=10.0):
     req = urllib.request.Request(
         url,
         headers={
@@ -494,16 +494,25 @@ def _http_get(opener, url, timeout=7.5):
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         },
     )
-    with opener.open(req, timeout=timeout) as resp:
-        return resp.geturl(), resp.read().decode("utf-8", errors="ignore")
+    last_err = None
+    for attempt in range(2):
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                return resp.geturl(), resp.read().decode("utf-8", errors="ignore")
+        except Exception as e:
+            last_err = e
+            if attempt == 0:
+                time.sleep(0.25)
+    raise last_err
 
 
-def _http_post(opener, url, payload, referer="", timeout=7.5):
+def _http_post(opener, url, payload, referer="", timeout=10.0):
     data = urllib.parse.urlencode(payload).encode("utf-8")
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36",
         "Content-Type": "application/x-www-form-urlencoded",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Origin": FEDENA_BASE.rstrip("/"),
     }
     if referer:
         headers["Referer"] = referer
@@ -709,7 +718,12 @@ def sync_fedena_http(username, password, force=False):
 
         used_cached_session = not bool(dash_html)
         direct_urls = []
-        for u in (cached.get("attendance_url"), FEDENA_ATTENDANCE_URL):
+        for u in (
+            cached.get("attendance_url"),
+            FEDENA_ATTENDANCE_URL,
+            "https://fedena.rajagiri.edu/student_attendance_reports",
+            "https://fedena.rajagiri.edu/attendance_reports",
+        ):
             if u and u not in direct_urls:
                 direct_urls.append(u)
 

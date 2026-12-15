@@ -875,7 +875,8 @@ def _ensure_mail_agent_window(allow_popup=False, cred_override=None):
     has_creds = bool(mail_u or mail_p)
     login_step_js = _build_gmail_login_step_js(mail_u, mail_p)
 
-    deadline = time.time() + (12.0 if (is_fresh or force_logout) else 4.5)
+    deadline = time.time() + (22.0 if (is_fresh or force_logout) else 12.0)
+    login_wait = 3.5 if has_creds else 0.4
     login_detected_at = 0.0
     redirected_landing = False
     switched_account = False
@@ -888,6 +889,8 @@ def _ensure_mail_agent_window(allow_popup=False, cred_override=None):
             cur_url = win.get_current_url() or ""
         except Exception:
             pass
+        if cur_url:
+            state["href"] = cur_url
         low_url = cur_url.lower()
 
         if _is_login_or_landing_url(low_url):
@@ -913,13 +916,15 @@ def _ensure_mail_agent_window(allow_popup=False, cred_override=None):
                     if step.get("kind") == "needs_2fa":
                         state = {"status": "needs_2fa", "href": cur_url}
                         break
+                    if step.get("action") in ("email_submitted", "pass_submitted", "chooser_matched", "chooser_other"):
+                        deadline = max(deadline, time.time() + 8.0)
                 except Exception:
                     pass
 
-            if time.time() - login_detected_at >= (5.0 if has_creds else 0.5):
+            if time.time() - login_detected_at >= login_wait:
                 state = {"status": "login", "href": cur_url}
                 break
-            time.sleep(0.45)
+            time.sleep(0.4)
             continue
 
         try:
@@ -950,6 +955,9 @@ def _ensure_mail_agent_window(allow_popup=False, cred_override=None):
         except Exception:
             pass
         time.sleep(0.14)
+
+    if state.get("status") == "loading" and _is_login_or_landing_url(state.get("href", "")):
+        state = {"status": "login", "href": state.get("href", "")}
 
     if state.get("status") == "auth_error":
         set_agent_signed_in(False)
@@ -1014,6 +1022,9 @@ def _start_mail_login_watcher():
     threading.Thread(target=_watch, daemon=True).start()
 
 
+_imap_needs_webview_emails = set()
+
+
 def run_mail_agent_sync(allow_popup=False, trigger_refresh=True, cred_override=None):
     saved = _clean_saved_status()
     cached = _safe_mail_cache(saved=saved)
@@ -1026,11 +1037,19 @@ def run_mail_agent_sync(allow_popup=False, trigger_refresh=True, cred_override=N
     keep_visible = False
     try:
         cred = cred_override if cred_override is not None else get_cred("mail")
+        mail_u = (cred.get("username") or "").strip().lower()
+        mail_p = cred.get("password") or ""
         no_webview = (webview is None or WEB_MODE or _RUNTIME_WEB_FALLBACK["active"])
-        if IS_LINUX or no_webview:
-            imap_res = sync_mail_imap(cred.get("username", ""), cred.get("password", ""))
+        try_imap = bool(mail_u and mail_p and mail_p != "agent_session") and (
+            no_webview or IS_LINUX or (mail_u not in _imap_needs_webview_emails)
+        )
+        if try_imap:
+            imap_res = sync_mail_imap(mail_u, mail_p)
             if imap_res.get("ok"):
+                _imap_needs_webview_emails.discard(mail_u)
                 return imap_res
+            if imap_res.get("needs_app_pw"):
+                _imap_needs_webview_emails.add(mail_u)
             if no_webview:
                 if imap_res.get("needs_app_pw"):
                     return {"ok": False, "needs_login": True, "message": imap_res.get("message", ""), "data": cached}
@@ -1956,6 +1975,8 @@ def _save_profile_and_creds(data, require_name=False):
         "saved": saved_after,
         "updated_services": updated_services,
         "started_sync": started_sync,
+        "timetable": get_timetable(),
+        "marks_data": get_marks_data(),
         "mail_email": ((new_mail.get("username") or "").strip() if saved_after.get("mail") else "") or "username@rajagiri.edu",
         "startup": _get_startup_sync_snapshot(),
     }, None
@@ -2311,8 +2332,16 @@ def api_timetable():
     if request.method == "GET":
         return jsonify({"ok": True, "data": get_timetable()})
     body = request.get_json(silent=True) or {}
+    if body.get("clear"):
+        prof = _get_student_profile()
+        blank = save_timetable({
+            "tutor": "",
+            "course_label": f"{prof['course']} {prof['semester']}",
+            "mon": [], "tue": [], "wed": [], "thu": [], "fri": [], "sat": [], "sat_jan2027": [],
+        })
+        return jsonify({"ok": True, "data": blank, "message": f"Cleared {prof['course']} {prof['semester']} timetable."})
     if body.get("reset"):
-        saved_tt = save_timetable(get_default_timetable())
+        saved_tt = save_timetable(get_default_timetable("MCA", "Sem 2"))
         return jsonify({"ok": True, "data": saved_tt, "message": "Loaded official MCA S2 timetable."})
     saved_tt = save_timetable(body.get("data") if isinstance(body.get("data"), dict) else body)
     return jsonify({"ok": True, "data": saved_tt, "message": "Timetable saved."})

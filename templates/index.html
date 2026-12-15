@@ -1689,24 +1689,29 @@
   <div class="modal-backdrop" id="tt-modal-backdrop" onclick="if(event.target===this) closeTimetableModal()">
     <div class="course-modal" style="max-width:660px;">
       <div class="modal-head">
-        <div><h3>Weekly Timetable</h3><div class="modal-sub" id="tt-modal-sub">MCA S2 • Class Tutor: Mr. Ajay Antony Joseph</div></div>
+        <div><h3>Weekly Timetable</h3><div class="modal-sub" id="tt-modal-sub">{{ student_course }} {{ student_semester }}</div></div>
         <div class="modal-actions">
-          <button type="button" class="mini-btn" onclick="resetMcaS2Timetable()" title="Restore official MCA S2 timetable">Reset MCA S2</button>
+          <button type="button" class="mini-btn" onclick="resetMcaS2Timetable()" title="Load MCA S2 template">Reset MCA S2</button>
+          <button type="button" class="mini-btn" onclick="clearTimetableUI()" title="Start with blank slots for MSc / other courses">Clear</button>
           <button type="button" class="mini-btn accent-btn" onclick="addTimetableRow()">+ Slot</button>
           <button type="button" class="save-btn" onclick="saveTimetableUI()">Save</button>
           <button type="button" class="mini-btn" onclick="closeTimetableModal()">×</button>
         </div>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span style="font-size:11px;color:var(--text-muted);white-space:nowrap;">Batch / Class Tutor</span>
+        <input id="tt-tutor-input" type="text" placeholder="e.g. Dr. Name (Optional)" oninput="if(timetableData) timetableData.tutor = this.value" style="flex:1;min-width:180px;padding:6px 10px;">
       </div>
       <div class="mod-tabs" id="tt-day-tabs"></div>
       <div class="mod-files" id="tt-rows-list"></div>
     </div>
   </div>
 
-  <!-- MCA S2 Marks & Internal Score Tracker Modal -->
+  <!-- Academic Marks & Internal Score Tracker Modal -->
   <div class="modal-backdrop" id="marks-modal-backdrop" onclick="if(event.target===this) closeMarksModal()">
     <div class="course-modal" style="max-width:740px;">
       <div class="modal-head">
-        <div><h3>MCA S2 Marks &amp; Internal Tracker</h3><div class="modal-sub">Track Series 1 (/50), Series 2 (/50), and Assignments (/20) • Saved locally</div></div>
+        <div><h3 id="marks-modal-title">{{ student_course }} {{ student_semester }} Marks &amp; Internal Tracker</h3><div class="modal-sub">Track Series 1 (/50), Series 2 (/50), and Assignments (/20) • Saved locally</div></div>
         <div class="modal-actions">
           <button type="button" class="mini-btn accent-btn" onclick="addMarksRow()">+ Subject</button>
           <button type="button" class="save-btn" onclick="saveMarksUI()">Save</button>
@@ -2167,6 +2172,12 @@
         document.getElementById("vault_full_name").value = studentName;
         if (data.student_course) document.getElementById("vault_course").value = data.student_course;
         if (data.student_semester) document.getElementById("vault_semester").value = data.student_semester;
+        if (data.timetable) { timetableData = data.timetable; renderTodayTimetable(); }
+        if (Array.isArray(data.marks_data)) marksData = data.marks_data;
+        if (data.student_course || data.student_semester) {
+          const mt = document.getElementById("marks-modal-title");
+          if (mt) mt.textContent = `${data.student_course || "Student"} ${data.student_semester || ""} Marks & Internal Tracker`;
+        }
         if (data.mail_email) document.getElementById("mail-card-email").textContent = data.mail_email;
         services.forEach(s => {
           const vU = document.getElementById(`${s}_user`), vP = document.getElementById(`${s}_pass`), badge = document.getElementById(`saved_${s}`);
@@ -3302,7 +3313,10 @@
     function updateTtField(idx, field, val) { if (timetableData[activeTtDay] && timetableData[activeTtDay][idx]) timetableData[activeTtDay][idx][field] = val; }
     function renderTimetableModal() {
       const subEl = document.getElementById("tt-modal-sub");
-      if (subEl) subEl.textContent = `MCA S2 • Class Tutor: ${timetableData?.tutor || "Mr. Ajay Antony Joseph"}`;
+      const courseLbl = (timetableData && timetableData.course_label) || (document.getElementById("header-course-chip")?.textContent || "Timetable");
+      if (subEl) subEl.textContent = timetableData?.tutor ? `${courseLbl} • Tutor: ${timetableData.tutor}` : `${courseLbl} • Click + Slot to add your classes`;
+      const tutIn = document.getElementById("tt-tutor-input");
+      if (tutIn) tutIn.value = (timetableData && timetableData.tutor) || "";
       document.getElementById("tt-day-tabs").innerHTML = TT_DAYS.map(d => `<button type="button" class="mod-tab ${activeTtDay === d ? "active" : ""}" onclick="selectTtDay('${d}')">${TT_LABELS[d]} (${((timetableData[d] || []).length)})</button>`).join("");
       const rows = timetableData[activeTtDay] || [];
       document.getElementById("tt-rows-list").innerHTML = rows.length ? rows.map((r, i) => `
@@ -3310,16 +3324,24 @@
           <input type="text" value="${escHtml(r.start)}" placeholder="09:00" onchange="updateTtField(${i}, 'start', this.value)">
           <input type="text" value="${escHtml(r.end)}" placeholder="10:30" onchange="updateTtField(${i}, 'end', this.value)">
           <input type="text" value="${escHtml(r.subject)}" placeholder="Subject" onchange="updateTtField(${i}, 'subject', this.value)">
-          <input type="text" value="${escHtml(r.room || '')}" placeholder="Faculty" onchange="updateTtField(${i}, 'room', this.value)">
+          <input type="text" value="${escHtml(r.room || '')}" placeholder="Faculty / Room" onchange="updateTtField(${i}, 'room', this.value)">
           <button type="button" class="mini-btn danger-btn" style="padding:5px 7px;" onclick="removeTtRow(${i})">×</button>
         </div>
       `).join("") : `<div class="mail-empty">No classes added for ${TT_LABELS[activeTtDay]}. Click <b>+ Slot</b> to add one.</div>`;
     }
     async function saveTimetableUI() {
       try {
+        const tutIn = document.getElementById("tt-tutor-input");
+        if (tutIn && timetableData) timetableData.tutor = tutIn.value.trim();
         const out = await (await fetch("/api/timetable", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ data: timetableData }) })).json();
         if (out.ok) { timetableData = out.data; renderTodayTimetable(); closeTimetableModal(); showToast(out.message || "Timetable saved.", true); }
       } catch { showToast("Could not save timetable.", false); }
+    }
+    async function clearTimetableUI() {
+      try {
+        const out = await (await fetch("/api/timetable", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ clear: true }) })).json();
+        if (out.ok) { timetableData = out.data; renderTimetableModal(); renderTodayTimetable(); showToast(out.message || "Timetable cleared.", true); }
+      } catch { showToast("Could not clear timetable.", false); }
     }
     async function resetMcaS2Timetable() {
       try {
@@ -3553,6 +3575,12 @@
           });
         }
         checkWifiStatus(false); renderFedenaAttendance(fedenaCache); renderMoodleData(moodleCache); renderMailSummary(mailCache);
+        if (data.timetable) { timetableData = data.timetable; renderTodayTimetable(); }
+        if (Array.isArray(data.marks_data)) marksData = data.marks_data;
+        if (data.student_course || data.student_semester) {
+          const mt = document.getElementById("marks-modal-title");
+          if (mt) mt.textContent = `${data.student_course || "Student"} ${data.student_semester || ""} Marks & Internal Tracker`;
+        }
         if (data.started_sync && data.startup) { openWelcomeLoader(studentName, data.startup); applyStartupSnapshot(data.startup, false); startStartupPolling(); }
         else showToast(data.message || "Saved!", true);
       } catch { showToast("Could not save changes.", false); } finally { btn.disabled = false; btn.textContent = "Save Changes"; }
