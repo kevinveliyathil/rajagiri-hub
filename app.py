@@ -569,8 +569,8 @@ def _connect_wifi_serialized(target_ssid=None, force_switch=False, cred_override
 
 
 def wifi_watchdog_worker():
-    """Waits for Windows Wi-Fi & UI to settle after boot; never hijacks home/hotspot Wi-Fi."""
-    time.sleep(4.0)
+    """Waits briefly for Wi-Fi adapter after boot and connects before Windows NCSI opens a browser."""
+    time.sleep(1.2)
     try:
         if _clean_saved_status().get("wifi"):
             settings = _clean_settings()
@@ -1982,6 +1982,29 @@ def _save_profile_and_creds(data, require_name=False):
     }, None
 
 
+_vault_unlock_state = {"until": 0.0}
+
+
+def _vault_session_unlock(ttl=1800.0):
+    _vault_unlock_state["until"] = time.time() + ttl
+
+
+def _vault_session_lock():
+    _vault_unlock_state["until"] = 0.0
+
+
+def _is_vault_authorized(body=None):
+    if not has_vault_pin():
+        return True
+    if time.time() <= _vault_unlock_state["until"]:
+        return True
+    pin = str((body or {}).get("pin") or "").strip()
+    if pin and verify_vault_pin(pin):
+        _vault_session_unlock()
+        return True
+    return False
+
+
 @app.route("/api/setup/complete", methods=["POST"])
 def api_setup_complete():
     data = request.get_json(silent=True) or {}
@@ -1995,6 +2018,8 @@ def api_setup_complete():
 @app.route("/api/save", methods=["POST"])
 def api_save():
     data = request.get_json(silent=True) or {}
+    if not _is_vault_authorized(data):
+        return jsonify({"ok": False, "pin_required": True, "message": "Unlock Vault with your Master PIN before editing credentials."}), 403
     res, err = _save_profile_and_creds(data, require_name=False)
     if err:
         return jsonify({"ok": False, "field": err[0], "message": err[1]}), 400
@@ -2207,6 +2232,7 @@ def api_vault_wipe():
             return jsonify({"ok": False, "pin_required": True, "message": "Enter your Master Vault PIN to wipe credentials."}), 403
     wipe_all_credentials()
     clear_vault_pin()
+    _vault_session_lock()
     set_setting("setup_completed", "0")
     set_setting("student_name", "")
     set_setting("student_course", "MCA")
@@ -2223,6 +2249,8 @@ def api_vault_wipe():
 @app.route("/api/vault/remove", methods=["POST"])
 def api_vault_remove():
     body = request.get_json(silent=True) or {}
+    if not _is_vault_authorized(body):
+        return jsonify({"ok": False, "pin_required": True, "message": "Unlock Vault with your Master PIN before removing credentials."}), 403
     svc = str(body.get("service") or "").strip().lower()
     if svc not in VAULT_SERVICES:
         return jsonify({"ok": False, "message": "Unknown service."}), 400
@@ -2293,12 +2321,18 @@ def api_vault_pin():
     pin = str(body.get("pin") or "").strip()
     if action == "verify":
         ok = verify_vault_pin(pin)
+        if ok:
+            _vault_session_unlock()
         return jsonify({"ok": ok, "pin_enabled": has_vault_pin(), "message": "Vault unlocked." if ok else "Incorrect Vault PIN."})
+    if action == "lock":
+        _vault_session_lock()
+        return jsonify({"ok": True, "pin_enabled": has_vault_pin(), "message": "Vault locked."})
     if action == "set":
         if has_vault_pin() and not verify_vault_pin(str(body.get("old_pin") or "")):
             return jsonify({"ok": False, "message": "Enter current PIN before changing it."}), 403
         try:
             set_vault_pin(pin)
+            _vault_session_unlock()
             return jsonify({"ok": True, "pin_enabled": True, "message": "Master Vault PIN enabled."})
         except ValueError as e:
             return jsonify({"ok": False, "message": str(e)}), 400
@@ -2306,6 +2340,7 @@ def api_vault_pin():
         if has_vault_pin() and not verify_vault_pin(pin):
             return jsonify({"ok": False, "message": "Incorrect current PIN."}), 403
         clear_vault_pin()
+        _vault_session_lock()
         return jsonify({"ok": True, "pin_enabled": False, "message": "Master Vault PIN removed."})
     return jsonify({"ok": False, "message": "Invalid PIN action."}), 400
 
@@ -2541,11 +2576,19 @@ def api_fedena_prefs():
 
 # ---------------- Moodle LMS Routes ----------------
 
+def _is_moodle_url_app(url):
+    try:
+        p = urlparse(str(url or "").strip())
+        return p.scheme == "https" and (p.hostname or "").lower() == "lms.rajagiri.edu"
+    except Exception:
+        return False
+
+
 @app.route("/api/lms/open", methods=["POST"])
 def api_lms():
     body = request.get_json(silent=True) or {}
     req_url = str(body.get("url") or "").strip()
-    if req_url.startswith(("http://", "https://")) and not req_url.startswith("https://lms.rajagiri.edu"):
+    if req_url.startswith(("http://", "https://")) and not _is_moodle_url_app(req_url):
         ok, err = ensure_internet_for_open()
         if not ok:
             return jsonify({"ok": False, "message": err})
@@ -2559,7 +2602,7 @@ def api_lms():
     if not ok:
         return jsonify({"ok": False, "message": err})
 
-    target_url = req_url if req_url.startswith("https://lms.rajagiri.edu") else MOODLE_MY_URL
+    target_url = req_url if _is_moodle_url_app(req_url) else MOODLE_MY_URL
     _open_moodle_interactive_window(cred, target_url=target_url)
     return jsonify({"ok": True, "message": "Opening Moodle LMS..."})
 
@@ -2804,6 +2847,10 @@ if __name__ == "__main__":
         os.makedirs(_DATA_DIR, exist_ok=True)
         with open(_RUNTIME_FILE, "w", encoding="utf-8") as f:
             json.dump({"port": port, "token": HUB_API_TOKEN}, f)
+        try:
+            os.chmod(_RUNTIME_FILE, 0o600)
+        except Exception:
+            pass
 
         # Start Flask and create window FIRST so boot-to-screen is immediate
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -2817,6 +2864,7 @@ if __name__ == "__main__":
             print(f"Rajagiri Hub running at http://127.0.0.1:{port}/")
             if LAN_MODE:
                 print(f"Android / Mobile PWA URL (same Wi-Fi): http://{lan_ip}:{port}/")
+                print("WARNING: --lan exposes Rajagiri Hub on your local network. Use only on a trusted private Wi-Fi/hotspot.")
             if not BG_MODE and not LAN_MODE:
                 webbrowser.open(f"http://127.0.0.1:{port}/")
             while not main_win_ref["quitting"]:

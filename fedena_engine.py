@@ -634,7 +634,8 @@ def _rank_next_hop_urls(links, base_url, extra_html=""):
         low = full.lower()
         if any(bad in low for bad in ("logout", "sign_out", "setting", "pdf", "leave_application", "csv", "xls")):
             return
-        if not low.startswith("https://fedena.rajagiri.edu"):
+        p = urllib.parse.urlparse(full)
+        if p.scheme != "https" or (p.hostname or "").lower() != "fedena.rajagiri.edu":
             return
         if full not in seen:
             seen.add(full)

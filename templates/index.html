@@ -1793,7 +1793,7 @@
     let lastAuthErrorServices = [], welcomeLoaderActive = false;
     let pingHistory = [];
 
-    const escHtml = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    const escHtml = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
     const normalizeServiceKey = (k) => k === "moodle" ? "lms" : k;
     const TT_DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sat_jan2027"];
     const TT_LABELS = { mon: "Mon", tue: "Tue", wed: "Wed", thu: "Thu", fri: "Fri", sat: "Sat", sat_jan2027: "Sat (Jan 2027+)" };
@@ -3214,7 +3214,7 @@
         if (m.is_unread && (m.tag === "Exam" || m.tag === "Placement" || m.tag === "Deadline" || (m.links && m.links.length))) {
           const formLink = (m.links || []).find(l => l.kind === "form" || l.kind === "meet");
           if (formLink) {
-            pills.push(`<button type="button" class="action-pill warn" onclick="openLms('${escHtml(formLink.url)}')"><b>${escHtml(formLink.label)} ↗</b> ${escHtml((m.subject || "").slice(0, 24))}</button>`);
+            pills.push(`<button type="button" class="action-pill warn" data-url="${escHtml(formLink.url)}" onclick="openLms(this.dataset.url)"><b>${escHtml(formLink.label)} ↗</b> ${escHtml((m.subject || "").slice(0, 24))}</button>`);
           } else {
             pills.push(`<button type="button" class="action-pill" onclick="openMailModal(getVisibleMailItems()[${idx}] || mailCache.today_items[${idx}])"><b>${escHtml(m.tag)}</b> ${escHtml((m.subject || "").slice(0, 26))}</button>`);
           }
@@ -3479,7 +3479,7 @@
       showToast(out.message, out.ok);
       if (out.ok) { vaultUnlocked = true; pinEl.value = ""; syncVaultPinUI(); }
     }
-    function lockVaultNow() { if (vaultPinEnabled) { vaultUnlocked = false; syncVaultPinUI(); showToast("Vault locked.", true); } }
+    function lockVaultNow() { if (vaultPinEnabled) { vaultUnlocked = false; syncVaultPinUI(); fetch("/api/vault/pin", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ action: "lock" }) }).catch(() => {}); showToast("Vault locked.", true); } }
     async function configureVaultPin() {
       const pEl = document.getElementById("vault-new-pin"), pin = pEl.value.trim();
       if (pin.length < 4) { showToast("PIN must be at least 4 characters.", false); return; }

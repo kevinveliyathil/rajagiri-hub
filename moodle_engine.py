@@ -89,6 +89,14 @@ def _safe_fs_name(name, fallback="Item", max_len=64):
     return (cleaned[:max_len].strip(" .") or fallback)
 
 
+def _is_moodle_url(url):
+    try:
+        p = urllib.parse.urlparse(str(url or "").strip())
+        return p.scheme == "https" and (p.hostname or "").lower() == "lms.rajagiri.edu"
+    except Exception:
+        return False
+
+
 def _strip_forcedownload(url):
     """Removes forcedownload=1 from Moodle pluginfile URLs so videos stream inline."""
     u = (url or "").strip()
@@ -132,7 +140,7 @@ def _extract_video_embed(url):
 
     path_low = urllib.parse.urlparse(u).path.lower()
     if any(path_low.endswith(ext) for ext in _VIDEO_MIME_MAP):
-        clean_u = _strip_forcedownload(u) if u.startswith(MOODLE_BASE) else u
+        clean_u = _strip_forcedownload(u) if _is_moodle_url(u) else u
         return {"kind": "video", "provider": "Direct Video", "raw_url": clean_u, "external_url": u}
 
     for host_key, label in (
@@ -436,7 +444,7 @@ class _MoodleCourseHTMLParser(HTMLParser):
                     "url": src,
                     "ext": "MP4",
                     "is_video": True,
-                    "downloadable": src.startswith(MOODLE_BASE),
+                    "downloadable": _is_moodle_url(src),
                 })
 
         if t == "video" and (attr.get("data-setup") or attr.get("data-setup-lazy")):
@@ -452,7 +460,7 @@ class _MoodleCourseHTMLParser(HTMLParser):
                         "url": src,
                         "ext": "VIDEO",
                         "is_video": True,
-                        "downloadable": src.startswith(MOODLE_BASE),
+                        "downloadable": _is_moodle_url(src),
                     })
 
         if self._act is not None:
@@ -983,7 +991,7 @@ def fetch_course_modules(username, password, course_id, course_name="", course_u
     if err:
         return {"ok": False, "message": err}
 
-    target_url = course_url if (course_url and course_url.startswith(MOODLE_BASE)) else f"{MOODLE_BASE}/course/view.php?id={cid}"
+    target_url = course_url if _is_moodle_url(course_url) else f"{MOODLE_BASE}/course/view.php?id={cid}"
 
     try:
         final_url, html = _http_get(opener, target_url, timeout=10.0)
@@ -1094,7 +1102,7 @@ def _download_single_url(opener, url, dest_dir, fallback_name):
 
 
 def download_moodle_resource(username, password, course_id, course_name, module_name, item_id, item_name, item_url):
-    if not item_url or not item_url.startswith(MOODLE_BASE):
+    if not _is_moodle_url(item_url):
         return {"ok": False, "message": "External links cannot be downloaded directly; use Open instead."}
 
     opener, _, err = _get_session(username, password)
@@ -1167,7 +1175,7 @@ def _scan_html_for_video(html_text, base_url, item_name, item_url):
         seen.add(cand)
         found = _extract_video_embed(cand)
         if found:
-            if found["kind"] == "video" and found["raw_url"].startswith(MOODLE_BASE):
+            if found["kind"] == "video" and _is_moodle_url(found["raw_url"]):
                 return _build_stream_payload(found["raw_url"], item_url, item_name)
             return {"ok": True, "title": item_name or "Class Video", **found}
     return None
@@ -1190,11 +1198,11 @@ def resolve_moodle_video(username, password, item_url, item_name="", item_key=""
 
     direct = _extract_video_embed(item_url)
     if direct:
-        if direct["kind"] == "video" and direct["raw_url"].startswith(MOODLE_BASE):
+        if direct["kind"] == "video" and _is_moodle_url(direct["raw_url"]):
             return _build_stream_payload(direct["raw_url"], item_url, item_name or "Class Recording", provider="Moodle Video")
         return {"ok": True, "title": item_name or "Class Video", **direct}
 
-    if not item_url or not item_url.startswith(MOODLE_BASE):
+    if not _is_moodle_url(item_url):
         return {"ok": False, "message": "Unsupported video URL.", "external_url": item_url}
 
     probe_url = item_url
@@ -1229,7 +1237,7 @@ def resolve_moodle_video(username, password, item_url, item_name="", item_key=""
 
                 emb = _extract_video_embed(final_url)
                 if emb:
-                    if emb["kind"] == "video" and emb["raw_url"].startswith(MOODLE_BASE):
+                    if emb["kind"] == "video" and _is_moodle_url(emb["raw_url"]):
                         return _build_stream_payload(emb["raw_url"], final_url, item_name)
                     return {"ok": True, "title": item_name or "Class Video", **emb}
 
@@ -1257,7 +1265,7 @@ def resolve_moodle_video(username, password, item_url, item_name="", item_key=""
 
 
 def open_moodle_video_stream(username, password, video_url, range_header=None):
-    if not video_url or not video_url.startswith(MOODLE_BASE):
+    if not _is_moodle_url(video_url):
         return None, "Blocked non-Moodle stream URL."
     clean_url = _strip_forcedownload(video_url)
 

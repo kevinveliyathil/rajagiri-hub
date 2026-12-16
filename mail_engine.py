@@ -5,6 +5,7 @@ import json
 import os
 import re
 import ssl
+import urllib.parse
 from datetime import date, datetime, timedelta
 from email.header import decode_header
 from email.utils import parsedate_to_datetime
@@ -557,7 +558,7 @@ def sync_mail_imap(email_addr, password, timeout=9):
     if not user or not pw or pw == "agent_session":
         return {"ok": False, "needs_login": True, "message": "Enter College Mail credentials first."}
 
-    gmail_base = f"https://mail.google.com/mail/u/?authuser={email_addr}"
+    gmail_base = f"https://mail.google.com/mail/u/?authuser={urllib.parse.quote(user)}"
     imap = None
     try:
         ctx = ssl.create_default_context()

@@ -774,11 +774,11 @@ def _associate_ssid(target_ssid, timeout=6.5):
 
     safe_profile = real_profile.replace('"', "").strip()
     iface = info.get("interface", "").replace('"', "").strip()
-    cmd = f'netsh wlan connect name="{safe_profile}"'
+    args = ["wlan", "connect", f"name={safe_profile}"]
     if iface:
-        cmd += f' interface="{iface}"'
+        args.append(f"interface={iface}")
 
-    out = _run_netsh(cmd)
+    out = _run_netsh(args)
     if "there is no profile" in out.lower() or "not found" in out.lower():
         return False, f"Windows could not find profile '{real_profile}'."
 

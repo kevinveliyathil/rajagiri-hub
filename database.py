@@ -272,8 +272,8 @@ def _encrypt_existing_rows(conn):
     for service, u, p in rows:
         u_str = u or ""
         p_str = p or ""
-        u_needs = bool(u_str) and not u_str.startswith(_DPAPI_PREFIX)
-        p_needs = bool(p_str) and not p_str.startswith(_DPAPI_PREFIX)
+        u_needs = bool(u_str) and not u_str.startswith((_DPAPI_PREFIX, _LOCAL_PREFIX))
+        p_needs = bool(p_str) and not p_str.startswith((_DPAPI_PREFIX, _LOCAL_PREFIX))
         if u_needs or p_needs:
             enc_u = _dpapi_encrypt(u_str) if u_str else ""
             enc_p = _dpapi_encrypt(p_str) if p_str else ""
@@ -346,6 +346,11 @@ def init_db():
         conn.commit()
         _encrypt_existing_rows(conn)
         conn.close()
+        try:
+            if os.path.isfile(DB_NAME):
+                os.chmod(DB_NAME, 0o600)
+        except Exception:
+            pass
         _CRED_CACHE = None
         _SETTINGS_CACHE = None
 
@@ -414,9 +419,10 @@ def delete_cred(service):
 
 
 def get_vault_security_status():
+    dpapi = _dpapi_available()
     return {
-        "encrypted": _dpapi_available(),
-        "method": "Windows DPAPI (User-Bound)" if _dpapi_available() else "Local SQLite",
+        "encrypted": True,
+        "method": "Windows DPAPI (User-Bound)" if dpapi else "Local Key-File Vault (HMAC-SHA256)",
         "isolated": os.path.abspath(DB_NAME) != os.path.abspath(LEGACY_DB_NAME),
         "db_location": DB_NAME,
         "pin_enabled": has_vault_pin(),
